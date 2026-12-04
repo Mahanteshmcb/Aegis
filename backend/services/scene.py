@@ -3,10 +3,10 @@ from typing import Dict, Any
 from backend import realtime
 
 
-async def broadcast_entity_update(entity: Dict[str, Any]):
-    """Broadcast a single entity update to realtime clients."""
+async def broadcast_entity_update(entity: Dict[str, Any], tenant_id: int | None):
+    """Broadcast a single entity update to authenticated tenant clients."""
     try:
-        await realtime.sio.emit("scene:entity_update", entity)
+        await realtime.emit_tenant_event("scene:entity_update", entity, tenant_id)
     except Exception:
         # Best-effort broadcast; don't fail the request if realtime is unavailable
         realtime.logger.exception("Failed to broadcast scene entity update")

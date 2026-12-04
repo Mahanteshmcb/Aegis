@@ -1,0 +1,58 @@
+services:
+  - type: web
+    name: aegis-api
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile.backend
+    dockerContext: .
+    dockerCommand: >-
+      sh -ec 'test -n "$MIGRATION_DATABASE_URL" &&
+      alembic -c backend/alembic.ini upgrade head &&
+      unset MIGRATION_DATABASE_URL &&
+      exec uvicorn backend.main:app --host 0.0.0.0 --port "$PORT"'
+    healthCheckPath: /api/v1/health/ready
+    autoDeployTrigger: "off"
+    envVars:
+      - key: PYTHONPATH
+        value: /app
+      - key: ENVIRONMENT
+        value: prod
+      - key: DEBUG
+        value: "false"
+      - key: SQLALCHEMY_ECHO
+        value: "false"
+      - key: AEGIS_DB_POOL_SIZE
+        value: "3"
+      - key: AEGIS_DB_MAX_OVERFLOW
+        value: "2"
+      - key: AEGIS_DB_POOL_TIMEOUT_SECONDS
+        value: "10"
+      - key: AEGIS_DB_POOL_RECYCLE_SECONDS
+        value: "300"
+      - key: DATABASE_URL
+        sync: false
+      - key: MIGRATION_DATABASE_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: CORS_ORIGINS
+        sync: false
+      - key: AEGIS_ALLOWED_HOSTS
+        sync: false
+      - key: CORS_ALLOW_METHODS
+        value: '["GET","POST","PUT","PATCH","DELETE","OPTIONS"]'
+      - key: CORS_ALLOW_HEADERS
+        value: '["Authorization","Content-Type","Accept","X-Requested-With","X-CSRF-Token"]'
+      - key: AEGIS_BOOTSTRAP_ADMIN_EMAIL
+        sync: false
+      - key: AEGIS_BOOTSTRAP_ADMIN_PASSWORD
+        sync: false
+      - key: AEGIS_ARDUINO_GATEWAY_ENABLED
+        value: "false"
+      - key: AEGIS_PHYSICAL_CONTROL_ENABLED
+        value: "false"
+      - key: AEGIS_DIGITAL_TWIN_MEDIA_UPLOADS_ENABLED
+        value: "false"
+      - key: VRYNDARA_FALLBACK_ENABLED
+        value: "true"

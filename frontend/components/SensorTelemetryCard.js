@@ -7,7 +7,7 @@ export default function SensorTelemetryCard() {
   const [message, setMessage] = useState('');
   const [busySensorId, setBusySensorId] = useState(null);
 
-  const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+  const token = null;
 
   const fetchSensors = async () => {
     setLoading(true);

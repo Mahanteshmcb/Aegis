@@ -7,14 +7,17 @@ from backend.device_adapters import (
     AdapterCommandError,
     AdapterUnavailableError,
     AdapterRegistry,
+    CommandAcknowledgement,
     DeviceCommand,
     DeviceContext,
+    DeviceTelemetry,
     GrpcAdapter,
     MqttAdapter,
     RestAdapter,
     SerialAdapter,
     SimulationAdapter,
     TelemetryValidationError,
+    dispatch_command,
 )
 
 
@@ -86,6 +89,8 @@ def test_serial_adapter_writes_standard_command_without_claiming_confirmation(co
 
 def test_grpc_adapter_maps_response_confirmation(command):
     class Response:
+        command_id = command.command_id
+        device_id = command.device_id
         accepted = True
         confirmed = True
         message = "robot accepted command"
@@ -96,6 +101,123 @@ def test_grpc_adapter_maps_response_confirmation(command):
 
     assert acknowledgement.confirmed is True
     assert acknowledgement.message == "robot accepted command"
+
+
+def test_grpc_adapter_rejects_mismatched_acknowledgement_identity(command):
+    class Response:
+        command_id = "another-command"
+        device_id = command.device_id
+        accepted = True
+        confirmed = True
+        message = "unrelated acknowledgement"
+
+    adapter = GrpcAdapter(lambda device_id: lambda request: Response())
+
+    with pytest.raises(AdapterCommandError, match="identity"):
+        adapter.execute(command)
+
+
+def test_dispatch_command_revalidates_acknowledgement_from_configured_adapter(monkeypatch):
+    from backend.config import settings
+
+    class MisconfiguredAdapter:
+        adapter_type = "grpc"
+
+        def execute(self, command):
+            return CommandAcknowledgement(
+                command_id="another-command",
+                device_id=command.device_id,
+                adapter_type=self.adapter_type,
+                accepted=True,
+                confirmed=True,
+                message="wrong command",
+                acknowledged_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        def normalize_telemetry(self, device, payload):
+            return DeviceTelemetry.from_message(device, payload)
+
+    registry = AdapterRegistry()
+    registry.register(MisconfiguredAdapter())
+    monkeypatch.setattr("backend.device_adapters.adapter_registry", registry)
+    device = type("Device", (), {
+        "device_id": "pump-01",
+        "tenant_id": 7,
+        "zone_id": 3,
+        "kind": "actuator",
+        "device_type": "pump",
+        "status": "online",
+        "adapter_type": "grpc",
+        "commissioned": True,
+        "simulation_enabled": False,
+    })()
+
+    monkeypatch.setattr(settings, "physical_control_enabled", True)
+    with pytest.raises(AdapterCommandError, match="identity"):
+        dispatch_command(device, "start", {})
+
+
+def test_physical_dispatch_requires_enablement_and_commissioning(monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.config import settings
+
+    calls = []
+
+    class PhysicalAdapter:
+        adapter_type = "grpc"
+
+        def execute(self, command):
+            calls.append(command)
+            return CommandAcknowledgement(
+                command_id=command.command_id,
+                device_id=command.device_id,
+                adapter_type=self.adapter_type,
+                accepted=True,
+                confirmed=True,
+                message="physical device acknowledged",
+                acknowledged_at=datetime.now(timezone.utc).isoformat(),
+            )
+
+        def normalize_telemetry(self, device, payload):
+            return DeviceTelemetry.from_message(device, payload)
+
+    registry = AdapterRegistry()
+    registry.register(PhysicalAdapter())
+    monkeypatch.setattr("backend.device_adapters.adapter_registry", registry)
+    monkeypatch.setattr(settings, "physical_control_enabled", False)
+    device = SimpleNamespace(
+        device_id="pump-01",
+        tenant_id=7,
+        zone_id=3,
+        kind="actuator",
+        device_type="pump",
+        status="online",
+        adapter_type="grpc",
+        commissioned=True,
+        simulation_enabled=False,
+    )
+
+    with pytest.raises(AdapterUnavailableError, match="disabled"):
+        dispatch_command(device, "start", {})
+    assert calls == []
+
+    monkeypatch.setattr(settings, "physical_control_enabled", True)
+    device.commissioned = False
+    with pytest.raises(AdapterUnavailableError, match="not commissioned"):
+        dispatch_command(device, "start", {})
+    assert calls == []
+
+    device.commissioned = True
+    device.simulation_enabled = True
+    with pytest.raises(AdapterUnavailableError, match="simulation-enabled"):
+        dispatch_command(device, "start", {})
+    assert calls == []
+
+    device.simulation_enabled = False
+    _, acknowledgement = dispatch_command(device, "start", {})
+    assert acknowledgement.confirmed is True
+    assert len(calls) == 1
 
 
 def test_adapter_registry_requires_explicit_hardware_configuration():

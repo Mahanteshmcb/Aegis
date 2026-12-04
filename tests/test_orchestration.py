@@ -271,8 +271,8 @@ class TestSuccessionOrchestrationEngine:
         assert RoboticAction.IRRIGATION in irrigation_trigger.robotic_actions
 
     @pytest.mark.asyncio
-    async def test_trigger_prioritization_and_execution(self, setup_engine):
-        """Test trigger prioritization and execution."""
+    async def test_trigger_prioritization_retains_actions_for_review(self, setup_engine):
+        """Test high-priority triggers remain advisory and never dispatch a robot action."""
         engine, _, robotics_mock, _ = setup_engine
 
         # Create test triggers with different priorities
@@ -304,17 +304,11 @@ class TestSuccessionOrchestrationEngine:
         assert engine.active_triggers[0].priority == 10  # Highest priority first
         assert engine.active_triggers[1].priority == 6
 
-        # Execute pending triggers (only high priority >= 8)
-        await engine._execute_pending_triggers()
+        engine._retain_pending_triggers()
 
-        # Verify high-priority trigger was executed
-        robotics_mock.dispatch_action.assert_called_once()
-        call_args = robotics_mock.dispatch_action.call_args
-        assert call_args[1]['action_type'] == RoboticAction.PEST_CONTROL.value
-
-        # Only high-priority trigger should remain
-        assert len(engine.active_triggers) == 1
-        assert engine.active_triggers[0].priority == 6
+        robotics_mock.dispatch_action.assert_not_called()
+        assert len(engine.active_triggers) == 2
+        assert engine.active_triggers[0].robotic_actions == [RoboticAction.PEST_CONTROL]
 
     @pytest.mark.asyncio
     async def test_full_orchestration_cycle(self, setup_engine):
@@ -347,6 +341,7 @@ class TestSuccessionOrchestrationEngine:
         decision = engine.decision_history[0]
         assert decision['zone_id'] == 1
         assert 'triggers_generated' in decision
+        robotics_mock.dispatch_action.assert_not_called()
 
     def test_decision_logging(self, setup_engine):
         """Test decision context logging for learning."""

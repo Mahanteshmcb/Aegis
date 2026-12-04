@@ -13,6 +13,9 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
+from ai.protos import device_pb2
+from backend.config import settings
+from google.protobuf.json_format import ParseDict
 
 SUPPORTED_ADAPTER_TYPES = frozenset({"simulation", "mqtt", "rest", "serial", "grpc"})
 
@@ -52,25 +55,67 @@ class DeviceCommand:
     name: str
     parameters: Mapping[str, Any]
     issued_at: str
+    idempotency_key: str | None = None
+    correlation_id: str | None = None
+    trace_id: str | None = None
+    device_kind: str = "unknown"
+    device_type: str = "unknown"
 
     @classmethod
     def create(
-        cls, device: DeviceContext, name: str, parameters: Mapping[str, Any]
+        cls,
+        device: DeviceContext,
+        name: str,
+        parameters: Mapping[str, Any],
+        *,
+        correlation_id: str | None = None,
+        trace_id: str | None = None,
     ) -> "DeviceCommand":
+        command_id = str(uuid4())
         return cls(
-            command_id=str(uuid4()),
+            command_id=command_id,
             device_id=device.device_id,
             tenant_id=device.tenant_id,
             zone_id=device.zone_id,
             name=name,
             parameters=dict(parameters),
             issued_at=datetime.now(timezone.utc).isoformat(),
+            idempotency_key=command_id,
+            correlation_id=correlation_id or command_id,
+            trace_id=trace_id,
+            device_kind=device.kind,
+            device_type=device.device_type,
         )
+
+    def to_proto(self) -> device_pb2.CommandEnvelope:
+        message = device_pb2.CommandEnvelope(
+            schema_version=1,
+            device=device_pb2.DeviceIdentity(
+                device_id=self.device_id,
+                tenant_id=self.tenant_id,
+                kind=self.device_kind,
+                device_type=self.device_type,
+            ),
+            command_id=self.command_id,
+            idempotency_key=self.idempotency_key or self.command_id,
+            command=self.name,
+            correlation_id=self.correlation_id or self.command_id,
+            trace_id=self.trace_id or "",
+        )
+        if self.zone_id is not None:
+            message.device.zone_id = self.zone_id
+        message.issued_at.FromDatetime(datetime.fromisoformat(self.issued_at))
+        ParseDict(dict(self.parameters), message.parameters)
+        return message
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "schema": "aegis.device-command.v1",
+            "schema_version": 1,
             "command_id": self.command_id,
+            "idempotency_key": self.idempotency_key or self.command_id,
+            "correlation_id": self.correlation_id or self.command_id,
+            "trace_id": self.trace_id,
             "device_id": self.device_id,
             "tenant_id": self.tenant_id,
             "zone_id": self.zone_id,
@@ -89,11 +134,105 @@ class DeviceTelemetry:
     value: float
     unit: str
     sampled_at: datetime
+    timestamp_source: str = "device_reported"
+    correlation_id: str | None = None
+    trace_id: str | None = None
+
+    def to_proto(self, device: DeviceContext) -> device_pb2.TelemetryEnvelope:
+        if (
+            self.device_id != device.device_id
+            or self.tenant_id != device.tenant_id
+            or self.zone_id != device.zone_id
+        ):
+            raise TelemetryValidationError(
+                "Telemetry identity does not match the device used to build its envelope"
+            )
+        message = device_pb2.TelemetryEnvelope(
+            schema_version=1,
+            device=device_pb2.DeviceIdentity(
+                device_id=self.device_id,
+                tenant_id=self.tenant_id,
+                kind=device.kind,
+                device_type=device.device_type,
+            ),
+            metric=self.sensor_type,
+            value=self.value,
+            unit=self.unit,
+            timestamp_source=(
+                device_pb2.DEVICE_REPORTED
+                if self.timestamp_source == "device_reported"
+                else device_pb2.GATEWAY_RECEIVED
+            ),
+            correlation_id=self.correlation_id or "",
+            trace_id=self.trace_id or "",
+        )
+        if self.zone_id is not None:
+            message.device.zone_id = self.zone_id
+        message.observed_at.FromDatetime(self.sampled_at)
+        return message
 
     @classmethod
     def from_message(
         cls, device: DeviceContext, payload: Mapping[str, Any]
     ) -> "DeviceTelemetry":
+        canonical = "device" in payload
+        if canonical:
+            schema_version = payload.get("schema_version", payload.get("schemaVersion"))
+            if type(schema_version) is not int or schema_version != 1:
+                raise TelemetryValidationError("Unsupported telemetry schema_version")
+            identity = payload.get("device")
+            if not isinstance(identity, Mapping):
+                raise TelemetryValidationError("Canonical telemetry requires a device identity")
+            def identity_field(name: str) -> Any:
+                camel_name = name.split("_")[0] + "".join(
+                    part.title() for part in name.split("_")[1:]
+                )
+                return identity.get(name, identity.get(camel_name))
+
+            for field, expected in (
+                ("device_id", device.device_id),
+                ("tenant_id", device.tenant_id),
+                ("kind", device.kind),
+                ("device_type", device.device_type),
+            ):
+                actual = identity_field(field)
+                if actual is None or str(actual) != str(expected):
+                    raise TelemetryValidationError(
+                        f"Telemetry device.{field} does not match its registered device"
+                    )
+            identity_zone_id = identity_field("zone_id")
+            if identity_zone_id is not None and identity_zone_id != device.zone_id:
+                raise TelemetryValidationError(
+                    "Telemetry device.zone_id does not match its registered device"
+                )
+
+            source = payload.get("timestamp_source", payload.get("timestampSource"))
+            if source not in {"DEVICE_REPORTED", "GATEWAY_RECEIVED"}:
+                raise TelemetryValidationError("Unsupported telemetry timestamp_source")
+            observed_at = payload.get("observed_at", payload.get("observedAt"))
+            if source == "DEVICE_REPORTED" and observed_at is None:
+                raise TelemetryValidationError(
+                    "DEVICE_REPORTED telemetry requires observed_at"
+                )
+            metric = payload.get("metric")
+            unit = payload.get("unit")
+            if not isinstance(metric, str) or not metric.strip():
+                raise TelemetryValidationError("Canonical telemetry requires a non-empty metric")
+            if not isinstance(unit, str) or not unit.strip():
+                raise TelemetryValidationError("Canonical telemetry requires a non-empty unit")
+            payload = {
+                "device_id": identity_field("device_id"),
+                "tenant_id": identity_field("tenant_id"),
+                "zone_id": identity_zone_id if identity_zone_id is not None else device.zone_id,
+                "value": payload.get("value"),
+                "unit": unit,
+                "sensor_type": metric,
+                "sampled_at": observed_at,
+                "timestamp_source": source,
+                "correlation_id": payload.get("correlation_id", payload.get("correlationId")),
+                "trace_id": payload.get("trace_id", payload.get("traceId")),
+            }
+
         message_device_id = payload.get("device_id", device.device_id)
         if str(message_device_id) != device.device_id:
             raise TelemetryValidationError("Telemetry device_id does not match its registered device")
@@ -106,6 +245,8 @@ class DeviceTelemetry:
         if tenant_id != device.tenant_id:
             raise TelemetryValidationError("Telemetry tenant_id does not match its registered device")
 
+        if isinstance(payload.get("value"), bool):
+            raise TelemetryValidationError("Telemetry value must be numeric")
         try:
             value = float(payload["value"])
         except (KeyError, TypeError, ValueError) as exc:
@@ -116,17 +257,21 @@ class DeviceTelemetry:
         raw_timestamp = payload.get("sampled_at", payload.get("timestamp"))
         if raw_timestamp is None:
             sampled_at = datetime.now(timezone.utc)
+            timestamp_source = "gateway_received"
         elif isinstance(raw_timestamp, datetime):
             sampled_at = raw_timestamp
+            timestamp_source = "device_reported"
         elif isinstance(raw_timestamp, str):
             try:
                 sampled_at = datetime.fromisoformat(raw_timestamp.replace("Z", "+00:00"))
             except ValueError as exc:
                 raise TelemetryValidationError("Telemetry timestamp must be ISO-8601") from exc
+            timestamp_source = "device_reported"
         else:
             raise TelemetryValidationError("Telemetry timestamp must be ISO-8601")
         if sampled_at.tzinfo is None:
             sampled_at = sampled_at.replace(tzinfo=timezone.utc)
+        sampled_at = sampled_at.astimezone(timezone.utc)
 
         sensor_type = str(payload.get("sensor_type") or device.device_type).strip()
         unit = str(payload.get("unit") or "raw").strip()
@@ -149,11 +294,21 @@ class DeviceTelemetry:
             value=value,
             unit=unit,
             sampled_at=sampled_at,
+            timestamp_source=(
+                "device_reported"
+                if payload.get("timestamp_source") == "DEVICE_REPORTED"
+                else "gateway_received"
+                if payload.get("timestamp_source") == "GATEWAY_RECEIVED"
+                else timestamp_source
+            ),
+            correlation_id=payload.get("correlation_id"),
+            trace_id=payload.get("trace_id"),
         )
 
     def to_payload(self) -> dict[str, Any]:
         return {
             "schema": "aegis.device-telemetry.v1",
+            "schema_version": 1,
             "device_id": self.device_id,
             "tenant_id": self.tenant_id,
             "zone_id": self.zone_id,
@@ -161,6 +316,9 @@ class DeviceTelemetry:
             "value": self.value,
             "unit": self.unit,
             "sampled_at": self.sampled_at.isoformat(),
+            "timestamp_source": self.timestamp_source,
+            "correlation_id": self.correlation_id,
+            "trace_id": self.trace_id,
         }
 
 
@@ -174,6 +332,21 @@ class CommandAcknowledgement:
     message: str
     acknowledged_at: str
     state: str | None = None
+
+    def to_proto(self) -> device_pb2.CommandAcknowledgement:
+        message = device_pb2.CommandAcknowledgement(
+            schema_version=1,
+            command_id=self.command_id,
+            device_id=self.device_id,
+            accepted=self.accepted,
+            confirmed=self.confirmed,
+            state=self.state or "",
+            message=self.message,
+        )
+        message.acknowledged_at.FromDatetime(
+            datetime.fromisoformat(self.acknowledged_at)
+        )
+        return message
 
     def to_payload(self) -> dict[str, Any]:
         payload = {
@@ -443,9 +616,14 @@ class GrpcAdapter(_AdapterBase):
             )
         except Exception as exc:
             raise AdapterCommandError("gRPC command call failed") from exc
-        accepted = getattr(response, "accepted", True) is True
+        if (
+            getattr(response, "command_id", None) != command.command_id
+            or getattr(response, "device_id", None) != command.device_id
+        ):
+            raise AdapterCommandError("gRPC acknowledgement identity does not match the command")
+        accepted = getattr(response, "accepted", False) is True
         confirmed = getattr(response, "confirmed", getattr(response, "acknowledged", False)) is True
-        message = getattr(response, "message", "gRPC endpoint accepted the command request")
+        message = getattr(response, "message", "gRPC endpoint returned a command acknowledgement")
         return self._acknowledgement(command, accepted, confirmed, str(message))
 
 
@@ -497,9 +675,26 @@ def device_context(device: Any) -> DeviceContext:
 def dispatch_command(
     device: Any, command_name: str, parameters: Mapping[str, Any]
 ) -> tuple[DeviceCommand, CommandAcknowledgement]:
+    adapter_type = str(device.adapter_type)
+    if adapter_type != "simulation":
+        if not settings.physical_control_enabled:
+            raise AdapterUnavailableError(
+                "Physical device control is disabled in this deployment"
+            )
+        if getattr(device, "commissioned", False) is not True:
+            raise AdapterUnavailableError("Physical device is not commissioned")
+        if getattr(device, "simulation_enabled", False) is True:
+            raise AdapterUnavailableError(
+                "A physical adapter device cannot be marked simulation-enabled"
+            )
     command = DeviceCommand.create(device_context(device), command_name, parameters)
-    adapter = adapter_registry.get(str(device.adapter_type))
+    adapter = adapter_registry.get(adapter_type)
     acknowledgement = adapter.execute(command)
+    if (
+        acknowledgement.command_id != command.command_id
+        or acknowledgement.device_id != command.device_id
+    ):
+        raise AdapterCommandError("Command acknowledgement identity does not match the command")
     if not acknowledgement.accepted:
         raise AdapterCommandError(acknowledgement.message or "Device rejected the command")
     return command, acknowledgement

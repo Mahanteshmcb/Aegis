@@ -5,6 +5,7 @@ const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
 
 const api = axios.create({
   baseURL: `${API_BASE_URL}/api/v1`,
+  withCredentials: true,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -15,6 +16,14 @@ api.interceptors.request.use((config) => {
   const token = getAuthToken();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
+  }
+  if (typeof document !== 'undefined') {
+    const csrfMatch = document.cookie
+      .split('; ')
+      .find((entry) => entry.startsWith('aegis_csrf='));
+    if (csrfMatch) {
+      config.headers['X-CSRF-Token'] = decodeURIComponent(csrfMatch.split('=')[1]);
+    }
   }
   return config;
 }, (error) => Promise.reject(error));

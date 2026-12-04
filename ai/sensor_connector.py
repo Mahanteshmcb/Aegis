@@ -5,20 +5,24 @@
 import asyncio
 import inspect
 import logging
+import uuid
 from typing import Dict, List, Optional, AsyncGenerator, Any
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock
 import grpc
 import json
+from backend.config import settings
+from backend.grpc_security import GrpcTlsSettings, create_client_channel, grpc_tls_settings_from_config
 
 from ai.protos.sensors_pb2 import (
-    SensorLocation, Coordinate3D, SensorHealth, SensorStatus,
+    SensorLocation, Coordinate3D, SensorHealth,
     StreamMycelialDataRequest, MycelialData, MycelialStatus,
     StreamAcousticDataRequest, AcousticData, PestActivityStatus,
     SensorRegistration, SensorType, SensorCapabilities,
     GetZoneSensorsRequest, ZoneSensorsResponse, SensorNetworkHealth,
+    SensorNetworkHealthRequest,
     BulkCalibrationRequest, CalibrationRequest, CalibrationType,
-    EmergencyShutdownRequest, PestScanRequest
+    EmergencyShutdownRequest, PestScanRequest, SensorHealthRequest
 )
 from ai.protos.sensors_pb2_grpc import (
     MycelialProbeServiceStub, AcousticPestMonitorServiceStub,
@@ -33,9 +37,19 @@ class SensorConnector:
     Handles real-time data streaming from mycelial probes and acoustic monitors.
     """
 
-    def __init__(self, host: str = "localhost", port: int = 50052):
+    MAX_CONNECT_ATTEMPTS = 3
+
+    def __init__(
+        self,
+        host: str = "localhost",
+        port: int = 50052,
+        timeout_seconds: float = 5.0,
+        tls: GrpcTlsSettings = GrpcTlsSettings(),
+    ):
         self.host = host
         self.port = port
+        self.timeout_seconds = timeout_seconds
+        self.tls = tls
         self.channel = None
         self.mycelial_stub = None
         self.acoustic_stub = None
@@ -44,22 +58,41 @@ class SensorConnector:
 
     async def connect(self) -> bool:
         """Establish gRPC connection to sensor services."""
-        try:
-            self.channel = grpc.aio.insecure_channel(f"{self.host}:{self.port}")
-            self.mycelial_stub = MycelialProbeServiceStub(self.channel)
-            self.acoustic_stub = AcousticPestMonitorServiceStub(self.channel)
-            self.management_stub = SensorManagementServiceStub(self.channel)
+        if self.channel is not None:
+            await self.disconnect()
 
-            # Test connection with a simple call
-            await self.get_sensor_network_health()
-            self.connected = True
-            logger.info(f"Connected to sensor services at {self.host}:{self.port}")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to connect to sensor services: {e}")
-            self.connected = False
-            return False
+        for attempt in range(self.MAX_CONNECT_ATTEMPTS):
+            try:
+                self.channel = create_client_channel(
+                    self.host, self.port, tls=self.tls, aio=True
+                )
+                self.mycelial_stub = MycelialProbeServiceStub(self.channel)
+                self.acoustic_stub = AcousticPestMonitorServiceStub(self.channel)
+                self.management_stub = SensorManagementServiceStub(self.channel)
+                await asyncio.wait_for(
+                    self.get_sensor_network_health(),
+                    timeout=self.timeout_seconds,
+                )
+                self.connected = True
+                logger.info("Connected to sensor services at %s:%s", self.host, self.port)
+                return True
+            except (grpc.aio.AioRpcError, asyncio.TimeoutError, OSError, ValueError) as exc:
+                logger.warning(
+                    "Sensor service connection attempt %s/%s failed: %s",
+                    attempt + 1,
+                    self.MAX_CONNECT_ATTEMPTS,
+                    exc,
+                )
+                self.connected = False
+                if self.channel is not None:
+                    await self.channel.close()
+                self.channel = None
+                self.mycelial_stub = None
+                self.acoustic_stub = None
+                self.management_stub = None
+                if attempt + 1 < self.MAX_CONNECT_ATTEMPTS:
+                    await asyncio.sleep(min(0.25 * (2 ** attempt), 2.0))
+        return False
 
     def _get_management_stub(self):
         """Return the management service stub, creating the channel lazily when needed."""
@@ -93,8 +126,7 @@ class SensorConnector:
             stub = await stub
         return stub
 
-    @staticmethod
-    async def _invoke_stub_method(stub, method_name: str, *args, **kwargs):
+    async def _invoke_stub_method(self, stub, method_name: str, *args, **kwargs):
         """Call a stub method in a way that accepts both async RPC stubs and plain mocked responses."""
         # If stub is a mock (from patch), call the method directly on it
         if type(stub).__module__.startswith('unittest.mock'):
@@ -108,6 +140,7 @@ class SensorConnector:
         
         # For real gRPC stubs
         method = getattr(stub, method_name)
+        kwargs.setdefault("timeout", self.timeout_seconds)
         result = method(*args, **kwargs)
         if inspect.isawaitable(result):
             result = await result
@@ -117,38 +150,59 @@ class SensorConnector:
         """Close gRPC connection."""
         if self.channel:
             await self.channel.close()
-            self.connected = False
-            logger.info("Disconnected from sensor services")
+        self.connected = False
+        self.channel = None
+        self.mycelial_stub = None
+        self.acoustic_stub = None
+        self.management_stub = None
+        logger.info("Disconnected from sensor services")
 
-    async def get_sensor_network_health(self) -> SensorNetworkHealth:
+    async def get_sensor_network_health(self, tenant_id: int = 0) -> SensorNetworkHealth:
         """Get overall health status of the sensor network."""
+        stub = await self._resolve_stub(self._get_management_stub)
+        correlation_id = str(uuid.uuid4())
         try:
-            from google.protobuf.empty_pb2 import Empty
-            response = await self.management_stub.GetSensorNetworkHealth(Empty())
-            return response
-        except Exception as e:
-            logger.error(f"Failed to get sensor network health: {e}")
-            # Return a basic health status for fallback
-            return SensorNetworkHealth(
-                total_sensors=0,
-                active_sensors=0,
-                offline_sensors=0,
-                error_sensors=0,
-                average_battery_level=0.0,
-                network_uptime_percent=0.0,
-                health_issues=[],
-                report_timestamp=None
+            return await self._invoke_stub_method(
+                stub,
+                "GetSensorNetworkHealth",
+                SensorNetworkHealthRequest(
+                    schema_version=1,
+                    tenant_id=tenant_id,
+                    correlation_id=correlation_id,
+                    trace_id=correlation_id,
+                ),
             )
+        except grpc.aio.AioRpcError:
+            self.connected = False
+            raise
+
+    async def health_check(self) -> bool:
+        """Check the configured service with a bounded RPC and no synthetic status."""
+        if not self.connected:
+            return await self.connect()
+        try:
+            await self.get_sensor_network_health()
+        except (grpc.aio.AioRpcError, asyncio.TimeoutError, ConnectionError):
+            self.connected = False
+            return False
+        self.connected = True
+        return True
 
     async def register_sensor(self, sensor_id: str, sensor_type: SensorType,
-                            zone_id: int, position: tuple) -> bool:
+                            zone_id: int, position: tuple,
+                            tenant_id: int = 0) -> bool:
         """Register a new sensor in the network."""
         try:
             stub = await self._resolve_stub(self._get_management_stub)
             location = SensorLocation(
                 zone_id=zone_id,
-                position=Coordinate3D(x=position[0], y=position[1], z=position[2])
+                position=Coordinate3D(x=position[0], y=position[1], z=position[2]),
+                schema_version=1,
+                tenant_id=tenant_id,
+                device_id=sensor_id,
+                correlation_id=str(uuid.uuid4()),
             )
+            location.trace_id = location.correlation_id
 
             capabilities = SensorCapabilities(
                 supported_data_types=["basic"],
@@ -165,7 +219,11 @@ class SensorConnector:
                 location=location,
                 capabilities=capabilities,
                 firmware_version="1.0.0",
-                installation_date=None
+                installation_date=None,
+                schema_version=1,
+                tenant_id=tenant_id,
+                correlation_id=location.correlation_id,
+                trace_id=location.trace_id,
             )
 
             response = await self._invoke_stub_method(stub, "RegisterSensor", registration)
@@ -177,31 +235,40 @@ class SensorConnector:
             return False
 
     async def get_zone_sensors(self, zone_id: int,
-                              sensor_types: List[int] = None) -> ZoneSensorsResponse:
+                              sensor_types: List[int] = None,
+                              tenant_id: int = 0) -> ZoneSensorsResponse:
         """Get all sensors in a specific zone."""
         try:
             stub = await self._resolve_stub(self._get_management_stub)
             request = GetZoneSensorsRequest(
                 zone_id=zone_id,
                 sensor_types=sensor_types or [],
-                include_health_status=True
+                include_health_status=True,
+                schema_version=1,
+                tenant_id=tenant_id,
+                correlation_id=str(uuid.uuid4()),
             )
+            request.trace_id = request.correlation_id
 
             response = await self._invoke_stub_method(stub, "GetZoneSensors", request)
             return response
 
         except Exception as e:
             logger.error(f"Failed to get sensors for zone {zone_id}: {e}")
-            return ZoneSensorsResponse(zone_id=zone_id, sensors=[], total_sensor_count=0)
+            raise ConnectionError(f"Unable to retrieve sensors for zone {zone_id}") from e
 
     async def stream_mycelial_data(self, zone_id: int, position: tuple,
-                                  data_types: List[str] = None) -> AsyncGenerator[MycelialData, None]:
+                                  data_types: List[str] = None,
+                                  sampling_interval_ms: int = 5000,
+                                  tenant_id: int = 0) -> AsyncGenerator[MycelialData, None]:
         """Stream real-time mycelial probe data."""
         try:
             stub = await self._resolve_stub(self._get_mycelial_stub)
             location = SensorLocation(
                 zone_id=zone_id,
-                position=Coordinate3D(x=position[0], y=position[1], z=position[2])
+                position=Coordinate3D(x=position[0], y=position[1], z=position[2]),
+                schema_version=1,
+                tenant_id=tenant_id,
             )
 
             # Convert string data types to enum values
@@ -219,40 +286,52 @@ class SensorConnector:
 
             request = StreamMycelialDataRequest(
                 location=location,
-                sampling_interval_ms=5000,  # 5 second intervals
-                data_types=mycelial_data_types
+                sampling_interval_ms=sampling_interval_ms,
+                data_types=mycelial_data_types,
+                schema_version=1,
+                tenant_id=tenant_id,
+                correlation_id=str(uuid.uuid4()),
             )
 
-            async for data in stub.StreamMycelialData(request):
+            async for data in stub.StreamMycelialData(request, timeout=self.timeout_seconds):
                 yield data
 
         except Exception as e:
             logger.error(f"Failed to stream mycelial data: {e}")
-            return
+            self.connected = False
+            raise
 
     async def stream_acoustic_data(self, zone_id: int, position: tuple,
-                                  sensitivity: float = 0.7) -> AsyncGenerator[AcousticData, None]:
+                                  sensitivity: float = 0.7,
+                                  sampling_interval_ms: int = 2000,
+                                  tenant_id: int = 0) -> AsyncGenerator[AcousticData, None]:
         """Stream real-time acoustic pest monitoring data."""
         try:
             stub = await self._resolve_stub(self._get_acoustic_stub)
             location = SensorLocation(
                 zone_id=zone_id,
-                position=Coordinate3D(x=position[0], y=position[1], z=position[2])
+                position=Coordinate3D(x=position[0], y=position[1], z=position[2]),
+                schema_version=1,
+                tenant_id=tenant_id,
             )
 
             request = StreamAcousticDataRequest(
                 location=location,
-                sampling_interval_ms=2000,  # 2 second intervals
+                sampling_interval_ms=sampling_interval_ms,
                 sensitivity_threshold=sensitivity,
-                target_pests=[]  # All pests
+                target_pests=[],  # All pests
+                schema_version=1,
+                tenant_id=tenant_id,
+                correlation_id=str(uuid.uuid4()),
             )
 
-            async for data in stub.StreamAcousticData(request):
+            async for data in stub.StreamAcousticData(request, timeout=self.timeout_seconds):
                 yield data
 
         except Exception as e:
             logger.error(f"Failed to stream acoustic data: {e}")
-            return
+            self.connected = False
+            raise
 
     async def get_mycelial_status(self, zone_id: int, position: tuple) -> MycelialStatus:
         """Get current mycelial network status."""
@@ -403,60 +482,31 @@ class SensorConnector:
             logger.error(f"Failed to initiate emergency shutdown: {e}")
             return False
 
-    async def get_sensor_health(self, sensor_id: str) -> SensorHealth:
-        """Get health status of a specific sensor."""
+    async def get_sensor_health(self, sensor_id: str, tenant_id: int = 0) -> SensorHealth:
+        """Return health for the registered sensor; never synthesize device state."""
+        if not self.connected or self.channel is None:
+            raise ConnectionError("Sensor gRPC service is unavailable")
+        stub = await self._resolve_stub(self._get_management_stub)
+        correlation_id = str(uuid.uuid4())
         try:
-            location = SensorLocation(zone_id=1, position=Coordinate3D(x=0, y=0, z=0))
-
-            mycelial_stub = await self._resolve_stub(self._get_mycelial_stub)
-
-            # If we got a mycelial mock, try to use the configured return values
-            if type(mycelial_stub).__module__.startswith('unittest.mock'):
-                health = mycelial_stub.GetMycelialProbeHealth(location)
-                if inspect.isawaitable(health):
-                    health = await health
-                if health is not None and hasattr(health, 'sensor_id'):
-                    return health
-
-            # Try acoustic stub only if connected
-            if self.connected and self.channel is not None:
-                try:
-                    acoustic_stub = await self._resolve_stub(self._get_acoustic_stub)
-                    if type(acoustic_stub).__module__.startswith('unittest.mock'):
-                        health = acoustic_stub.GetAcousticSensorHealth(location)
-                        if inspect.isawaitable(health):
-                            health = await health
-                        if health is not None and hasattr(health, 'sensor_id'):
-                            return health
-
-                    # Try acoustic health (real gRPC)
-                    try:
-                        health = await self._invoke_stub_method(acoustic_stub, "GetAcousticSensorHealth", location)
-                        return health
-                    except:
-                        pass
-                except:
-                    pass
-
-            # Try mycelial health (real gRPC) if connected
-            if self.connected and self.channel is not None:
-                try:
-                    health = await self._invoke_stub_method(mycelial_stub, "GetMycelialProbeHealth", location)
-                    return health
-                except:
-                    pass
-
-            # Return basic health status
-            return SensorHealth(
-                sensor_id=sensor_id,
-                status=SensorStatus.SENSOR_OFFLINE,
-                battery_level=0.0,
-                signal_strength=0.0
+            return await self._invoke_stub_method(
+                stub,
+                "GetSensorHealth",
+                SensorHealthRequest(
+                    sensor_id=sensor_id,
+                    schema_version=1,
+                    tenant_id=tenant_id,
+                    correlation_id=correlation_id,
+                    trace_id=correlation_id,
+                ),
             )
-
-        except Exception as e:
-            logger.error(f"Failed to get sensor health for {sensor_id}: {e}")
-            return SensorHealth(sensor_id=sensor_id, status=SensorStatus.SENSOR_ERROR)
+        except grpc.aio.AioRpcError as exc:
+            if exc.code() in {
+                grpc.StatusCode.UNAVAILABLE,
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+            }:
+                self.connected = False
+            raise
 
 # Global sensor connector instance
 sensor_connector: Optional[SensorConnector] = None
@@ -465,13 +515,23 @@ async def get_sensor_connector() -> SensorConnector:
     """Get or create the global sensor connector instance."""
     global sensor_connector
     if sensor_connector is None:
-        sensor_connector = SensorConnector()
+        sensor_connector = SensorConnector(
+            host=settings.sensor_host,
+            port=settings.sensor_port,
+            timeout_seconds=settings.sensor_timeout,
+            tls=grpc_tls_settings_from_config(settings),
+        )
         await sensor_connector.connect()
     return sensor_connector
 
-async def initialize_sensor_connector(host: str = "localhost", port: int = 50052) -> SensorConnector:
+async def initialize_sensor_connector(
+    host: str = "localhost",
+    port: int = 50052,
+    timeout_seconds: float = 5.0,
+    tls: GrpcTlsSettings = GrpcTlsSettings(),
+) -> SensorConnector:
     """Initialize the sensor connector with specific host/port."""
     global sensor_connector
-    sensor_connector = SensorConnector(host, port)
+    sensor_connector = SensorConnector(host, port, timeout_seconds, tls)
     await sensor_connector.connect()
     return sensor_connector

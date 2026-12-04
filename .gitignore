@@ -8,6 +8,13 @@ __pycache__/
 *.env
 .venv/
 .env
+.env.production
+.env.*
+!.env.example
+
+# Local customer credentials and runtime data
+customer-data/
+initial-admin.txt
 
 # Node
 node_modules/
@@ -44,6 +51,8 @@ tests/results/*
 dist/
 build/
 .next/
+frontend/out/
+/release/
 
 # Database
 *.sqlite3

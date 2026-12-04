@@ -1,4 +1,12 @@
-export default function Button({ children, variant = 'primary', onClick, type = 'button', className = '' }) {
+export default function Button({
+  children,
+  variant = 'primary',
+  onClick,
+  type = 'button',
+  className = '',
+  disabled = false,
+  loading = false,
+}) {
   const baseStyle = "px-5 py-3 rounded-xl font-semibold transition duration-200 ease-out shadow-aet focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-aegis-primary";
   
   const variants = {
@@ -8,9 +16,11 @@ export default function Button({ children, variant = 'primary', onClick, type = 
   };
 
   return (
-    <button 
-      type={type} 
-      onClick={onClick} 
+    <button
+      type={type}
+      onClick={onClick}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
       className={`${baseStyle} ${variants[variant]} ${className}`}
     >
       {children}

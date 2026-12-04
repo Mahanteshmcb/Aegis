@@ -7,6 +7,16 @@ def test_build_estate_seed_snapshot_has_realistic_systems():
     snapshot = build_estate_seed_snapshot()
 
     assert snapshot["site_name"] == "Aegis Estate"
+    assert all(zone.get("spatial_position") for zone in snapshot["zones"])
+    scene_models = {
+        device["device_id"]: device.get("scene_model")
+        for device in snapshot["devices"]
+        if device.get("scene_model")
+    }
+    assert scene_models["estate-hvac-unit-1"] == "polyhaven-exterior-aircon-unit"
+    assert scene_models["estate-generator-1"] == "polyhaven-portable-generator"
+    assert scene_models["estate-covered-car-1"] == "polyhaven-covered-car"
+    assert all(zone.get("dimensions") for zone in snapshot["zones"])
 
     zone_names = {zone["name"] for zone in snapshot["zones"]}
     assert len(snapshot["zones"]) >= 8

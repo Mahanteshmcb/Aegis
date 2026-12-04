@@ -2,14 +2,98 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Droplet, Plus, RefreshCw, TrendingUp } from 'lucide-react';
 import useCurrentUser from '../hooks/useCurrentUser';
 import {
+  createIrrigationSystem,
+  createWaterPurificationUnit,
+  createWaterRecyclingLoop,
   createWaterCollectionSystem,
+  deleteIrrigationSystem,
+  deleteWaterCollectionSystem,
+  deleteWaterPurificationUnit,
+  deleteWaterRecyclingLoop,
   getIrrigationSystems,
   getWaterCollectionSystems,
   getWaterPurificationUnits,
   getWaterQualityReadings,
   getWaterRecyclingLoops,
+  updateIrrigationSystem,
+  updateWaterCollectionSystem,
+  updateWaterPurificationUnit,
+  updateWaterRecyclingLoop,
   advanceWaterSimulation,
 } from '../utils/api';
+
+const WATER_RESOURCE_CONFIG = {
+  collection: {
+    title: 'Water collection system',
+    fields: [
+      { key: 'system_name', label: 'Name', type: 'text', required: true },
+      { key: 'collection_type', label: 'Collection type', type: 'select', options: ['rainfall', 'condensation', 'greywater', 'surface_runoff'] },
+      { key: 'capacity_liters', label: 'Capacity (L)', type: 'number', required: true },
+      { key: 'current_volume_liters', label: 'Current volume (L)', type: 'number' },
+      { key: 'active', label: 'Active', type: 'checkbox' },
+      { key: 'location', label: 'Location', type: 'text' },
+    ],
+    defaults: { system_name: '', collection_type: 'rainfall', capacity_liters: '', current_volume_liters: 0, active: true, location: '' },
+    create: createWaterCollectionSystem,
+    update: updateWaterCollectionSystem,
+    remove: deleteWaterCollectionSystem,
+    list: 'collections',
+  },
+  purification: {
+    title: 'Purification unit',
+    fields: [
+      { key: 'unit_name', label: 'Name', type: 'text', required: true },
+      { key: 'purification_type', label: 'Treatment type', type: 'select', options: ['reverse_osmosis', 'uv', 'carbon_filter', 'multi_stage'] },
+      { key: 'status', label: 'Status', type: 'select', options: ['ready', 'active', 'maintenance', 'offline'] },
+      { key: 'flow_rate_lpm', label: 'Flow rate (L/min)', type: 'number' },
+      { key: 'efficiency_percent', label: 'Efficiency (%)', type: 'number' },
+      { key: 'input_volume_liters', label: 'Input (L)', type: 'number' },
+      { key: 'output_volume_liters', label: 'Output (L)', type: 'number' },
+      { key: 'maintenance_interval_days', label: 'Maintenance interval (days)', type: 'number' },
+    ],
+    defaults: { unit_name: '', purification_type: 'reverse_osmosis', status: 'ready', flow_rate_lpm: '', efficiency_percent: 95, input_volume_liters: 0, output_volume_liters: 0, maintenance_interval_days: 30 },
+    create: createWaterPurificationUnit,
+    update: updateWaterPurificationUnit,
+    remove: deleteWaterPurificationUnit,
+    list: 'purificationUnits',
+  },
+  irrigation: {
+    title: 'Irrigation system',
+    fields: [
+      { key: 'system_name', label: 'Name', type: 'text', required: true },
+      { key: 'irrigation_type', label: 'Irrigation type', type: 'select', options: ['drip', 'sprinkler', 'hydroponic', 'micro'] },
+      { key: 'status', label: 'Status', type: 'select', options: ['idle', 'watering', 'scheduled'] },
+      { key: 'zone_id', label: 'Zone ID', type: 'number' },
+      { key: 'scheduled_frequency_minutes', label: 'Frequency (minutes)', type: 'number' },
+      { key: 'water_per_cycle_liters', label: 'Water per cycle (L)', type: 'number' },
+      { key: 'soil_moisture_target_percent', label: 'Soil moisture target (%)', type: 'number' },
+      { key: 'optimization_enabled', label: 'Optimization enabled', type: 'checkbox' },
+    ],
+    defaults: { system_name: '', irrigation_type: 'drip', status: 'idle', zone_id: '', scheduled_frequency_minutes: '', water_per_cycle_liters: '', soil_moisture_target_percent: 60, optimization_enabled: true },
+    create: createIrrigationSystem,
+    update: updateIrrigationSystem,
+    remove: deleteIrrigationSystem,
+    list: 'irrigationSystems',
+  },
+  recycling: {
+    title: 'Water recycling loop',
+    fields: [
+      { key: 'loop_name', label: 'Name', type: 'text', required: true },
+      { key: 'loop_type', label: 'Loop type', type: 'select', options: ['greywater_reuse', 'condensate_recovery', 'runoff_capture'] },
+      { key: 'source_system', label: 'Source system', type: 'text' },
+      { key: 'destination_system', label: 'Destination system', type: 'text' },
+      { key: 'active', label: 'Active', type: 'checkbox' },
+      { key: 'daily_recycled_liters', label: 'Daily recycled (L)', type: 'number' },
+      { key: 'total_recycled_liters', label: 'Total recycled (L)', type: 'number' },
+      { key: 'efficiency_percent', label: 'Efficiency (%)', type: 'number' },
+    ],
+    defaults: { loop_name: '', loop_type: 'greywater_reuse', source_system: '', destination_system: '', active: true, daily_recycled_liters: 0, total_recycled_liters: 0, efficiency_percent: 85 },
+    create: createWaterRecyclingLoop,
+    update: updateWaterRecyclingLoop,
+    remove: deleteWaterRecyclingLoop,
+    list: 'recyclingLoops',
+  },
+};
 
 export default function WaterDashboard() {
   const { loading: authLoading, token } = useCurrentUser();
@@ -21,10 +105,10 @@ export default function WaterDashboard() {
   const [loadingData, setLoadingData] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [simulating, setSimulating] = useState(false);
-  const [showForm, setShowForm] = useState(false);
+  const [resourceEditor, setResourceEditor] = useState(null);
+  const [resourceDraft, setResourceDraft] = useState({});
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
-  const [formData, setFormData] = useState({ system_name: '', collection_type: 'rainfall', capacity_liters: '', location: '' });
 
   const fetchWaterData = useCallback(async () => {
     if (!token) return;
@@ -64,31 +148,107 @@ export default function WaterDashboard() {
     return { storedVolume, totalCapacity, dailyRecycled, activeLoops, quality };
   }, [collections, qualityReadings, recyclingLoops]);
 
-  const handleCreateSystem = async (event) => {
+  const openResourceEditor = (type, record = null) => {
+    setResourceEditor({ type, id: record?.id || null });
+    setResourceDraft({ ...WATER_RESOURCE_CONFIG[type].defaults, ...(record || {}) });
+    setError('');
+  };
+
+  const saveResource = async (event) => {
     event.preventDefault();
-    const capacity = Number(formData.capacity_liters);
-    if (!formData.system_name.trim() || !Number.isFinite(capacity) || capacity <= 0) {
-      setError('Enter a system name and a capacity greater than zero.');
-      return;
+    const config = WATER_RESOURCE_CONFIG[resourceEditor.type];
+    const payload = {};
+    for (const field of config.fields) {
+      const value = resourceDraft[field.key];
+      if (field.type === 'checkbox') {
+        payload[field.key] = Boolean(value);
+      } else if (field.type === 'number') {
+        if (value === '' || value === null || value === undefined) {
+          if (field.required) {
+            setError(`${field.label} is required.`);
+            return;
+          }
+          payload[field.key] = null;
+        } else {
+          const number = Number(value);
+          if (!Number.isFinite(number)) {
+            setError(`${field.label} must be a valid number.`);
+            return;
+          }
+          payload[field.key] = number;
+        }
+      } else {
+        const text = String(value || '').trim();
+        if (field.required && !text) {
+          setError(`${field.label} is required.`);
+          return;
+        }
+        payload[field.key] = text || (field.required ? '' : null);
+      }
     }
     setSubmitting(true);
     setError('');
     try {
-      await createWaterCollectionSystem(token, {
-        ...formData,
-        system_name: formData.system_name.trim(),
-        capacity_liters: capacity,
-        location: formData.location.trim() || null,
-      });
-      setFormData({ system_name: '', collection_type: 'rainfall', capacity_liters: '', location: '' });
-      setShowForm(false);
-      setSuccess('Collection system registered.');
+      if (resourceEditor.id) {
+        await config.update(token, resourceEditor.id, payload);
+      } else {
+        await config.create(token, payload);
+      }
+      setResourceEditor(null);
+      setSuccess(`${config.title} ${resourceEditor.id ? 'updated' : 'created'}.`);
       await fetchWaterData();
     } catch (createError) {
-      setError(createError.message || 'Unable to register collection system.');
+      setError(createError.message || `Unable to save ${config.title.toLowerCase()}.`);
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const removeResource = async (type, record) => {
+    const config = WATER_RESOURCE_CONFIG[type];
+    if (!window.confirm(`Delete "${record.system_name || record.unit_name || record.loop_name}"?`)) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      await config.remove(token, record.id);
+      setSuccess(`${config.title} deleted.`);
+      await fetchWaterData();
+    } catch (deleteError) {
+      setError(deleteError.message || `Unable to delete ${config.title.toLowerCase()}.`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const renderResourcePanel = (type, records, titleField) => {
+    const config = WATER_RESOURCE_CONFIG[type];
+    return (
+      <section key={type} className="rounded-lg border border-slate-700 bg-slate-800/50 p-5">
+        <div className="mb-4 flex items-center justify-between gap-2">
+          <h2 className="text-lg font-bold text-white">{config.title}s</h2>
+          <button type="button" onClick={() => openResourceEditor(type)} className="inline-flex min-h-10 items-center gap-2 rounded bg-cyan-700 px-3 py-2 text-sm text-white">
+            <Plus size={16} /> Add
+          </button>
+        </div>
+        {records.length === 0 ? <p className="text-sm text-slate-400">No {config.title.toLowerCase()} records.</p> : <div className="space-y-3">
+          {records.map((record) => <article key={record.id} className="rounded border border-slate-700 bg-slate-900/60 p-3">
+            <div className="flex items-start justify-between gap-2">
+              <div><h3 className="font-semibold text-white">{record[titleField]}</h3><p className="text-xs capitalize text-slate-400">{record.purification_type || record.irrigation_type || record.loop_type || record.status}</p></div>
+              <div className="flex gap-2">
+                <button type="button" onClick={() => openResourceEditor(type, record)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit</button>
+                <button type="button" onClick={() => removeResource(type, record)} disabled={submitting} className="min-h-10 rounded border border-red-900 px-3 py-2 text-xs text-red-200 disabled:opacity-50">Delete</button>
+              </div>
+            </div>
+            <dl className="mt-3 grid grid-cols-2 gap-2 text-xs">
+              {config.fields.filter((field) => field.key !== titleField).map((field) => <div key={field.key}>
+                <dt className="text-slate-500">{field.label}</dt>
+                <dd className="wrap-break-words text-slate-200">{field.type === 'checkbox' ? (record[field.key] ? 'Yes' : 'No') : (record[field.key] ?? '—')}</dd>
+              </div>)}
+            </dl>
+          </article>)}
+        </div>}
+      </section>
+    );
   };
 
   const handleAdvanceSimulation = async () => {
@@ -163,21 +323,12 @@ export default function WaterDashboard() {
         <div className="flex items-center justify-between mb-6">
           <h2 className="text-2xl font-bold text-white">Water Collection Systems</h2>
           <button
-            onClick={() => setShowForm((visible) => !visible)}
+            onClick={() => openResourceEditor('collection')}
             className="flex items-center gap-2 bg-cyan-600 hover:bg-cyan-700 text-white px-4 py-2 rounded-lg transition-colors"
           >
-            <Plus size={20} /> {showForm ? 'Cancel' : 'Add System'}
+            <Plus size={20} /> Add System
           </button>
         </div>
-
-        {showForm && <form onSubmit={handleCreateSystem} className="mb-6 grid gap-3 rounded border border-slate-700 bg-slate-900/70 p-4 md:grid-cols-4">
-          <input required maxLength={200} aria-label="System name" value={formData.system_name} onChange={(event) => setFormData({ ...formData, system_name: event.target.value })} placeholder="System name" className="rounded border border-slate-600 bg-slate-950 px-3 py-2 text-white" />
-          <select aria-label="Collection type" value={formData.collection_type} onChange={(event) => setFormData({ ...formData, collection_type: event.target.value })} className="rounded border border-slate-600 bg-slate-950 px-3 py-2 text-white">
-            <option value="rainfall">Rainfall</option><option value="condensation">Condensation</option><option value="greywater">Greywater</option>
-          </select>
-          <input required type="number" min="1" step="any" aria-label="Capacity in liters" value={formData.capacity_liters} onChange={(event) => setFormData({ ...formData, capacity_liters: event.target.value })} placeholder="Capacity (L)" className="rounded border border-slate-600 bg-slate-950 px-3 py-2 text-white" />
-          <div className="flex gap-2"><input aria-label="Location" value={formData.location} onChange={(event) => setFormData({ ...formData, location: event.target.value })} placeholder="Location" className="min-w-0 flex-1 rounded border border-slate-600 bg-slate-950 px-3 py-2 text-white" /><button type="submit" disabled={submitting} className="rounded bg-cyan-700 px-4 py-2 text-white disabled:opacity-50">{submitting ? 'Saving...' : 'Save'}</button></div>
-        </form>}
 
         {loadingData ? <p className="py-8 text-center text-slate-400">Loading water systems...</p> : collections.length === 0 ? <p className="py-8 text-center text-slate-400">No collection systems registered.</p> : <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {collections.map((collection) => (
@@ -218,10 +369,20 @@ export default function WaterDashboard() {
                     <p className="text-white font-semibold text-sm">{collection.location || 'Not specified'}</p>
                   </div>
                 </div>
+                <div className="mt-4 flex gap-2 border-t border-slate-600 pt-3">
+                  <button type="button" onClick={() => openResourceEditor('collection', collection)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit full record</button>
+                  <button type="button" onClick={() => removeResource('collection', collection)} disabled={submitting} className="min-h-10 rounded border border-red-900 px-3 py-2 text-xs text-red-200 disabled:opacity-50">Delete</button>
+                </div>
               </div>
             </div>
           ))}
         </div>}
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-3">
+        {renderResourcePanel('purification', purificationUnits, 'unit_name')}
+        {renderResourcePanel('irrigation', irrigationSystems, 'system_name')}
+        {renderResourcePanel('recycling', recyclingLoops, 'loop_name')}
       </div>
 
       {/* System Health */}
@@ -270,6 +431,33 @@ export default function WaterDashboard() {
           </div>
         </div>
       </div>
+      {resourceEditor && <div className="fixed inset-0 z-100 flex items-center justify-center bg-black/70 p-4" role="presentation">
+        <form onSubmit={saveResource} role="dialog" aria-modal="true" aria-label={`${resourceEditor.id ? 'Edit' : 'Add'} ${WATER_RESOURCE_CONFIG[resourceEditor.type].title.toLowerCase()}`} className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+          <div className="mb-5 flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold text-white">{resourceEditor.id ? 'Edit' : 'Add'} {WATER_RESOURCE_CONFIG[resourceEditor.type].title}</h2>
+              <p className="mt-1 text-xs text-slate-400">Values are manually configured or simulated; they do not prove a live hardware connection.</p>
+            </div>
+            <button type="button" onClick={() => setResourceEditor(null)} className="min-h-10 rounded border border-slate-700 px-3 text-sm text-slate-300">Close</button>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {WATER_RESOURCE_CONFIG[resourceEditor.type].fields.map((field) => <label key={field.key} className="text-sm text-slate-300">
+              {field.label}
+              {field.type === 'checkbox'
+                ? <input type="checkbox" checked={Boolean(resourceDraft[field.key])} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.checked }))} className="ml-3 h-4 w-4 accent-cyan-600" />
+                : field.type === 'select'
+                  ? <select required={field.required} value={resourceDraft[field.key] ?? ''} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.value }))} className="mt-1 block min-h-11 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-white">
+                    {field.options.map((option) => <option key={option} value={option}>{option.replaceAll('_', ' ')}</option>)}
+                  </select>
+                  : <input required={field.required} type={field.type} min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? 'any' : undefined} value={resourceDraft[field.key] ?? ''} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.value }))} className="mt-1 block min-h-11 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-white" />}
+            </label>)}
+          </div>
+          <div className="mt-6 flex justify-end gap-3">
+            <button type="button" onClick={() => setResourceEditor(null)} disabled={submitting} className="min-h-11 rounded border border-slate-700 px-4 py-2 text-sm text-slate-200">Cancel</button>
+            <button type="submit" disabled={submitting} className="min-h-11 rounded bg-cyan-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{submitting ? 'Saving…' : 'Save changes'}</button>
+          </div>
+        </form>
+      </div>}
     </div>
   );
 }

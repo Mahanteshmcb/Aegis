@@ -61,6 +61,51 @@ def test_water_collection_system_creation_and_retrieval(test_db):
     assert systems[0]["system_name"] == "Main Rainwater Tank"
 
 
+def test_water_collection_records_can_be_updated_and_deleted_with_tenant_scope(test_db):
+    tenant = create_tenant(test_db, "water_crud_tenant_a")
+    other_tenant = create_tenant(test_db, "water_crud_tenant_b")
+    user = create_operator_user(test_db, "water_crud_a@test.com", tenant.id)
+    other_user = create_operator_user(test_db, "water_crud_b@test.com", other_tenant.id)
+    token = get_token_for_user(user)
+    other_token = get_token_for_user(other_user)
+    headers = {"Authorization": f"Bearer {token}"}
+
+    created = client.post(
+        "/api/v1/water/collection",
+        json={"system_name": "Roof tank", "collection_type": "rainfall", "capacity_liters": 100},
+        headers=headers,
+    )
+    assert created.status_code == 200
+    system_id = created.json()["id"]
+
+    updated = client.put(
+        f"/api/v1/water/collection/{system_id}",
+        json={"system_name": "North roof tank", "capacity_liters": 80, "current_volume_liters": 60},
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["system_name"] == "North roof tank"
+    assert updated.json()["current_volume_liters"] == 60
+
+    too_small = client.put(
+        f"/api/v1/water/collection/{system_id}",
+        json={"capacity_liters": 50},
+        headers=headers,
+    )
+    assert too_small.status_code == 422
+
+    cross_tenant = client.put(
+        f"/api/v1/water/collection/{system_id}",
+        json={"system_name": "Other tenant"},
+        headers={"Authorization": f"Bearer {other_token}"},
+    )
+    assert cross_tenant.status_code == 404
+
+    deleted = client.delete(f"/api/v1/water/collection/{system_id}", headers=headers)
+    assert deleted.status_code == 200
+    assert client.get("/api/v1/water/collection", headers=headers).json() == []
+
+
 def test_water_purification_unit_creation_and_retrieval(test_db):
     """Test creating and retrieving water purification units."""
     # Setup

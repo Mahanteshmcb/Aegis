@@ -31,6 +31,10 @@ npm run dev
 - **Email:** `admin@aegis.com`
 - **Password:** `admin1234`
 
+These credentials are for the local development demo only. Production startup
+requires an explicitly configured first administrator and never resets an
+existing administrator's password.
+
 ### 5. Access Points
 | Component | URL |
 |-----------|-----|

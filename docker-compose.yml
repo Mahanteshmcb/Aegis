@@ -1,32 +1,87 @@
-version: '3.8'
-
 services:
   postgres:
-    image: postgres:14-alpine
+    image: postgres:16-alpine
     environment:
-      POSTGRES_DB: aegis_db
-      POSTGRES_USER: aegis_user
-      POSTGRES_PASSWORD: secure_password
-    ports:
-      - "5432:5432"
+      POSTGRES_DB: ${POSTGRES_DB:-aegis_db}
+      POSTGRES_USER: ${POSTGRES_USER:-aegis_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - aegis-network
 
   backend:
     build:
       context: .
       dockerfile: Dockerfile.backend
+    dns_opt:
+      - "timeout:1"
+      - "attempts:1"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     depends_on:
-      - postgres
+      migrate:
+        condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgresql://aegis_user:secure_password@postgres:5432/aegis_db
-      JWT_SECRET_KEY: change_this_in_prod
+      ENVIRONMENT: prod
+      DEBUG: "false"
+      SQLALCHEMY_ECHO: "false"
+      AEGIS_DB_POOL_SIZE: "3"
+      AEGIS_DB_MAX_OVERFLOW: "2"
+      AEGIS_DB_POOL_TIMEOUT_SECONDS: "10"
+      AEGIS_DB_POOL_RECYCLE_SECONDS: "300"
+      DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL in the deployment environment}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:?Set JWT_SECRET_KEY in the deployment environment}
       JWT_ALGORITHM: HS256
       JWT_ACCESS_TOKEN_EXPIRE_MINUTES: 15
       JWT_REFRESH_TOKEN_EXPIRE_DAYS: 7
-      VRYNDARA_HOST: vryndara-kernel
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS to a JSON array of HTTPS origins}
+      CORS_ALLOW_METHODS: '["GET","POST","PUT","PATCH","DELETE","OPTIONS"]'
+      CORS_ALLOW_HEADERS: '["Authorization","Content-Type","Accept","X-Requested-With","X-CSRF-Token"]'
+      AEGIS_ALLOWED_HOSTS: ${AEGIS_ALLOWED_HOSTS:?Set AEGIS_ALLOWED_HOSTS to a JSON array of accepted hostnames}
+      AEGIS_PHYSICAL_CONTROL_ENABLED: "false"
+      AEGIS_ARDUINO_GATEWAY_ENABLED: "false"
+      AEGIS_DIGITAL_TWIN_MEDIA_UPLOADS_ENABLED: "false"
+      AEGIS_BOOTSTRAP_ADMIN_EMAIL: ${AEGIS_BOOTSTRAP_ADMIN_EMAIL:-}
+      AEGIS_BOOTSTRAP_ADMIN_PASSWORD: ${AEGIS_BOOTSTRAP_ADMIN_PASSWORD:-}
+      VRYNDARA_HOST: ${VRYNDARA_HOST:-host.docker.internal}
+      VRYNDARA_PORT: ${VRYNDARA_PORT:-50051}
+      GRPC_ROOT_CERTIFICATES: ${GRPC_ROOT_CERTIFICATES:-}
+      GRPC_CLIENT_CERTIFICATE: ${GRPC_CLIENT_CERTIFICATE:-}
+      GRPC_CLIENT_PRIVATE_KEY: ${GRPC_CLIENT_PRIVATE_KEY:-}
+    networks:
+      - aegis-network
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/api/v1/health/ready', timeout=2)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 45s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile.backend
+    command: ["alembic", "-c", "backend/alembic.ini", "upgrade", "head"]
+    restart: "no"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      MIGRATION_DATABASE_URL: ${MIGRATION_DATABASE_URL:?Set MIGRATION_DATABASE_URL to the direct PostgreSQL migrator URL}
     networks:
       - aegis-network
 
@@ -34,8 +89,14 @@ services:
     build:
       context: ./frontend
       dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:?Set NEXT_PUBLIC_API_URL to the public HTTPS API origin}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NODE_ENV=production
     networks:

@@ -1,11 +1,12 @@
 import random
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from backend.database import Zone
 from backend.models.digital_twin import DigitalTwinDevice
 from backend.models.safety import EmergencyStop
-from backend.models_db import AuditLog, DigitalTwinTelemetry
+from backend.models_db import AuditLog, DigitalTwinTelemetry, Tenant
 from backend.audit_utils import record_actor_audit_event
 from backend.services import digital_twin
 from backend.services.digital_twin import tick_once
@@ -175,6 +176,8 @@ def test_sensor_alert_emits_once_per_episode_and_clears_on_recovery(db, monkeypa
 
     recurrence = tick_once(db, tenant_id=1)[0]
     assert recurrence["alert"]["event_id"] != first_event_id
+    assert first["adapter_type"] == "simulation"
+    assert first["simulation_enabled"] is True
     transitions = [
         event
         for event in db.query(AuditLog).filter(
@@ -191,6 +194,9 @@ def test_sensor_alert_emits_once_per_episode_and_clears_on_recovery(db, monkeypa
     ]
     assert transitions[0].actor_email == "system@aegis.local"
     assert transitions[0].details["severity"] == "warning"
+    assert transitions[0].details["adapter_type"] == "simulation"
+    assert transitions[0].details["simulation_enabled"] is True
+    assert transitions[0].details["commissioned"] is False
 
 
 def test_day77_low_soil_moisture_starts_irrigation(db):
@@ -205,6 +211,7 @@ def test_day77_low_soil_moisture_starts_irrigation(db):
                 "source_device_id": "soil-automation", "direction": "below",
                 "threshold": 20, "on_command": "on", "off_command": "off",
             },
+            commissioned=True,
         ),
     ])
     db.commit()
@@ -229,6 +236,8 @@ def test_day77_low_soil_moisture_starts_irrigation(db):
     ]
     assert len(automation_events) == 1
     assert automation_events[0].details["source_device_id"] == "soil-automation"
+    assert automation_events[0].details["command_id"]
+    assert automation_events[0].details["acknowledgment"]["status"] == "simulation_only"
 
     tick_once(db, tenant_id=1, rng=random.Random(0))
     assert len([
@@ -239,6 +248,141 @@ def test_day77_low_soil_moisture_starts_irrigation(db):
         ).all()
         if (event.details or {}).get("device_id") == "pump-automation"
     ]) == 1
+
+
+def test_uncommissioned_automation_fails_safe_and_audits_confirmation_block(db):
+    db.add_all([
+        DigitalTwinDevice(
+            tenant_id=1,
+            device_id="uncommissioned-automation-source",
+            name="Soil probe",
+            kind="sensor",
+            device_type="soil_moisture",
+            control_mode="manual",
+            state={
+                "value": 5.0,
+                "sampled_at": datetime.now(timezone.utc).isoformat(),
+            },
+        ),
+        DigitalTwinDevice(
+            tenant_id=1,
+            device_id="uncommissioned-automation-pump",
+            name="Uncommissioned pump",
+            kind="actuator",
+            device_type="pump",
+            state={"command": "on", "output": "active"},
+            automation_policy={
+                "source_device_id": "uncommissioned-automation-source",
+                "direction": "below",
+                "threshold": 20,
+                "on_command": "on",
+                "off_command": "off",
+            },
+        ),
+    ])
+    db.commit()
+
+    snapshots = tick_once(db, tenant_id=1, rng=random.Random(0))
+    pump = next(
+        item for item in snapshots
+        if item["device_id"] == "uncommissioned-automation-pump"
+    )
+    assert pump["state"]["output"] == "idle"
+    assert pump["state"]["command"] == "stop"
+    assert pump["state"]["automation"]["block_category"] == "confirmation"
+
+    audits = db.query(AuditLog).filter_by(
+        event_type="digital_twin.automation_command_blocked",
+        entity_id=str(pump["id"]),
+    ).all()
+    audit = next(
+        event for event in audits
+        if (event.details or {}).get("device_id")
+        == "uncommissioned-automation-pump"
+    )
+    assert audit.actor_email == "system@aegis.local"
+    assert audit.outcome == "blocked"
+    assert audit.details["command_id"]
+    assert audit.details["confirmation_required"] is True
+    assert audit.details["acknowledgment"]["status"] == "not_dispatched"
+
+
+def test_automation_rejects_commands_outside_the_device_allowlist(db):
+    db.add_all([
+        DigitalTwinDevice(
+            tenant_id=1,
+            device_id="allowlist-source",
+            name="Soil probe",
+            kind="sensor",
+            device_type="soil_moisture",
+            control_mode="manual",
+            state={"value": 5.0, "sampled_at": datetime.now(timezone.utc).isoformat()},
+        ),
+        DigitalTwinDevice(
+            tenant_id=1,
+            device_id="allowlist-pump",
+            name="Irrigation pump",
+            kind="actuator",
+            device_type="pump",
+            automation_policy={
+                "source_device_id": "allowlist-source",
+                "direction": "below",
+                "threshold": 20,
+                "on_command": "start;shutdown",
+                "off_command": "off",
+            },
+        ),
+    ])
+    db.commit()
+
+    snapshots = tick_once(db, tenant_id=1, rng=random.Random(0))
+    pump = next(item for item in snapshots if item["device_id"] == "allowlist-pump")
+
+    assert pump["state"]["command"] == "stop"
+    assert pump["state"]["output"] == "idle"
+    assert pump["state"]["automation"]["matched"] is False
+    assert pump["state"]["automation"]["blocked_reason"] == "unsupported_automation_command"
+
+
+def test_ingested_sensor_data_does_not_keep_interlocked_automation_active(db):
+    tenant = Tenant(name="Automation interlock ingest tenant")
+    db.add(tenant)
+    db.flush()
+    sensor = DigitalTwinDevice(
+        tenant_id=tenant.id,
+        device_id="interlock-ingest-source",
+        name="Soil probe",
+        kind="sensor",
+        device_type="soil_moisture",
+        state={"value": 10.0},
+    )
+    pump = DigitalTwinDevice(
+        tenant_id=tenant.id,
+        device_id="interlock-ingest-pump",
+        name="Interlocked pump",
+        kind="actuator",
+        device_type="pump",
+        interlocked=True,
+        interlock_reason="Maintenance lock",
+        automation_policy={
+            "source_device_id": "interlock-ingest-source",
+            "direction": "below",
+            "threshold": 20,
+            "on_command": "on",
+            "off_command": "off",
+        },
+        state={"command": "on", "output": "active"},
+    )
+    db.add_all([sensor, pump])
+    db.commit()
+
+    digital_twin.ingest_sensor_sample(db, sensor, 5.0, "%", datetime.utcnow())
+
+    db.refresh(pump)
+    assert pump.state["command"] == "stop"
+    assert pump.state["output"] == "idle"
+    assert pump.state["command_blocked_reason"] == "Device interlock is active: Maintenance lock"
+    assert pump.state["automation"]["matched"] is False
 
 
 def test_automation_does_not_act_on_an_offline_source_or_actuator(db):
@@ -284,12 +428,12 @@ def test_automation_source_resolution_is_tenant_scoped(db):
         DigitalTwinDevice(
             tenant_id=1, device_id="shared-probe", name="Tenant one probe",
             kind="sensor", device_type="soil_moisture", control_mode="manual",
-            state={"value": 10.0},
+            state={"value": 10.0, "sampled_at": datetime.utcnow().isoformat()},
         ),
         DigitalTwinDevice(
             tenant_id=2, device_id="shared-probe", name="Tenant two probe",
             kind="sensor", device_type="soil_moisture", control_mode="manual",
-            state={"value": 90.0},
+            state={"value": 90.0, "sampled_at": datetime.utcnow().isoformat()},
         ),
         DigitalTwinDevice(
             tenant_id=1, device_id="pump-one", name="Tenant one pump",
@@ -301,6 +445,7 @@ def test_automation_source_resolution_is_tenant_scoped(db):
                 "on_command": "on",
                 "off_command": "off",
             },
+            commissioned=True,
         ),
         DigitalTwinDevice(
             tenant_id=2, device_id="pump-two", name="Tenant two pump",
@@ -312,6 +457,7 @@ def test_automation_source_resolution_is_tenant_scoped(db):
                 "on_command": "on",
                 "off_command": "off",
             },
+            commissioned=True,
         ),
     ])
     db.commit()
@@ -525,6 +671,8 @@ def test_robot_demo_kinematics_obey_speed_target_and_stop(db):
     assert moving["state"]["activity"] == "moving"
     assert moving["state"]["battery"] == pytest.approx(79.991667)
     assert moving["state"]["simulation"]["model"] == "robot_point_kinematics_demo"
+    assert moving["position_configured"] is False
+    assert moving["state"]["simulation_origin_position"] == {"x": 0.0, "y": 0.0, "z": 0.0}
 
     robot = db.query(DigitalTwinDevice).filter_by(device_id="kinematic-demo-rover").one()
     robot.state = {**robot.state, "command": "stop"}
@@ -612,6 +760,7 @@ def test_day80_automation_lifecycle_runs_and_recovers(db):
             "source_device_id": "soil-lifecycle", "direction": "below",
             "threshold": 20, "on_command": "on", "off_command": "off",
         },
+        commissioned=True,
     )
     manual_pump = DigitalTwinDevice(
         tenant_id=1, device_id="manual-pump-lifecycle", name="Manual pump", kind="actuator",
@@ -696,6 +845,7 @@ def test_device_lifecycle_and_command_write_structured_audit(client, test_db, mo
         "name": "Audited Pump",
         "kind": "actuator",
         "device_type": "pump",
+        "control_mode": "manual",
         "state": {"output": "idle"},
     })
     assert created.status_code == 200, created.text
@@ -703,7 +853,7 @@ def test_device_lifecycle_and_command_write_structured_audit(client, test_db, mo
 
     updated = client.put(f"/api/v1/digital-twin/devices/{device_id}", headers=headers, json={"name": "Updated Pump"})
     assert updated.status_code == 200, updated.text
-    commanded = client.post(f"/api/v1/digital-twin/devices/{device_id}/control", headers=headers, json={"command": "on"})
+    commanded = client.post(f"/api/v1/digital-twin/devices/{device_id}/control", headers=headers, json={"command": "on", "confirmed": True})
     assert commanded.status_code == 200, commanded.text
     deleted = client.delete(f"/api/v1/digital-twin/devices/{device_id}", headers=headers)
     assert deleted.status_code == 200, deleted.text
@@ -722,6 +872,227 @@ def test_device_lifecycle_and_command_write_structured_audit(client, test_db, mo
         audit_db.close()
 
 
+def test_device_command_history_is_audited_and_tenant_scoped(client, test_db, monkeypatch):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer testtoken"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "command-history-pump",
+        "name": "Command history pump",
+        "kind": "actuator",
+        "device_type": "pump",
+        "control_mode": "manual",
+    })
+    assert created.status_code == 200, created.text
+    device_id = created.json()["id"]
+    commanded = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/control",
+        headers=headers,
+        json={"command": "on", "confirmed": True},
+    )
+    assert commanded.status_code == 200, commanded.text
+
+    history = client.get(
+        f"/api/v1/digital-twin/devices/{device_id}/commands?limit=10",
+        headers=headers,
+    )
+    assert history.status_code == 200, history.text
+    assert history.json()["device_id"] == "command-history-pump"
+    assert history.json()["data"][0]["event_type"] == "device_commanded"
+    assert history.json()["data"][0]["details"]["command"] == "on"
+
+    other_tenant_db = test_db()
+    try:
+        other_device = DigitalTwinDevice(
+            tenant_id=2,
+            device_id="other-tenant-command-history",
+            name="Other tenant pump",
+            kind="actuator",
+            device_type="pump",
+        )
+        other_tenant_db.add(other_device)
+        other_tenant_db.commit()
+        other_device_id = other_device.id
+    finally:
+        other_tenant_db.close()
+
+    denied = client.get(
+        f"/api/v1/digital-twin/devices/{other_device_id}/commands",
+        headers=headers,
+    )
+    assert denied.status_code == 404
+
+
+def test_device_scene_model_is_allowlisted_and_persisted(client, test_db, monkeypatch):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer testtoken"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "modeled-rover",
+        "name": "Modeled rover",
+        "kind": "robot",
+        "device_type": "rover",
+        "scene_model": "service-truck",
+    })
+    assert created.status_code == 200, created.text
+    assert created.json()["scene_model"] == "service-truck"
+
+    invalid_create = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "wrong-kind-model",
+        "name": "Wrong kind model",
+        "kind": "sensor",
+        "device_type": "temperature",
+        "scene_model": "service-truck",
+    })
+    assert invalid_create.status_code == 422
+
+    invalid_update = client.put(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}",
+        headers=headers,
+        json={"scene_model": "equipment-crate"},
+    )
+    assert invalid_update.status_code == 422
+
+    update = client.put(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}",
+        headers=headers,
+        json={"scene_model": "utility-vehicle"},
+    )
+    assert update.status_code == 200, update.text
+    assert update.json()["scene_model"] == "utility-vehicle"
+
+
+@pytest.mark.parametrize(
+    ("kind", "device_type", "scene_model"),
+    [
+        ("sensor", "camera", "polyhaven-security-camera-01"),
+        ("sensor", "camera", "polyhaven-security-camera-02"),
+        ("sensor", "energy_consumption", "polyhaven-retro-multimeter"),
+        ("actuator", "hvac", "polyhaven-exterior-aircon-unit"),
+        ("actuator", "generator", "polyhaven-portable-generator"),
+        ("actuator", "ventilation", "polyhaven-ceiling-fan"),
+        ("actuator", "irrigation_pump", "polyhaven-modular-industrial-pipes"),
+        ("robot", "field_vehicle", "polyhaven-covered-car"),
+    ],
+)
+def test_reviewed_estate_models_are_supported_for_operational_devices(
+    client, test_db, monkeypatch, kind, device_type, scene_model
+):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    response = client.post(
+        "/api/v1/digital-twin/devices",
+        headers={"Authorization": "Bearer testtoken"},
+        json={
+            "device_id": f"reviewed-{device_type}",
+            "name": f"Reviewed {device_type}",
+            "kind": kind,
+            "device_type": device_type,
+            "scene_model": scene_model,
+        },
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["scene_model"] == scene_model
+
+
+def test_simulation_reading_is_editable_and_persisted_without_disabling_simulation(
+    client, test_db, monkeypatch
+):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "editable-sim-sensor",
+        "name": "Editable simulation sensor",
+        "kind": "sensor",
+        "device_type": "temperature",
+        "state": {"value": 21.0, "unit": "C"},
+    })
+    assert created.status_code == 200, created.text
+
+    updated = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/simulation-reading",
+        headers=headers,
+        json={
+            "expected_last_updated": created.json()["last_updated"],
+            "value": 27.5,
+            "unit": "°C",
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["device"]["state"]["value"] == 27.5
+    assert updated.json()["device"]["state"]["source"] == "simulation"
+    assert updated.json()["device"]["simulation_enabled"] is True
+    assert updated.json()["telemetry"]["source"] == "simulation"
+
+    reported = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/telemetry",
+        headers=headers,
+        json={"value": 28.0, "unit": "°C"},
+    )
+    assert reported.status_code == 200, reported.text
+    assert reported.json()["device"]["simulation_enabled"] is False
+    assert "source" not in reported.json()["device"]["state"]
+
+    db = test_db()
+    try:
+        device = db.query(DigitalTwinDevice).filter_by(
+            id=created.json()["id"]
+        ).one()
+        samples = db.query(DigitalTwinTelemetry).filter_by(
+            device_id=device.id
+        ).order_by(DigitalTwinTelemetry.id).all()
+        assert device.state["value"] == 28.0
+        assert device.simulation_enabled is False
+        assert len(samples) == 2
+        assert samples[0].snapshot["state"]["source"] == "simulation"
+        assert "source" not in samples[1].snapshot["state"]
+    finally:
+        db.close()
+
+    stale = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/simulation-reading",
+        headers=headers,
+        json={
+            "expected_last_updated": created.json()["last_updated"],
+            "value": 28.0,
+            "unit": "°C",
+        },
+    )
+    assert stale.status_code == 409
+
+
+@pytest.mark.parametrize("control_mode", ["automation", "ai"])
+def test_non_manual_control_mode_rejects_manual_commands(
+    client, test_db, monkeypatch, control_mode
+):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": f"{control_mode}-actuator",
+        "name": f"{control_mode} actuator",
+        "kind": "actuator",
+        "device_type": "relay",
+        "control_mode": control_mode,
+        "state": {"output": "idle"},
+    })
+    assert created.status_code == 200, created.text
+
+    response = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
+        headers=headers,
+        json={"command": "on", "confirmed": True},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == (
+        f"Manual commands require manual control mode; current mode is '{control_mode}'"
+    )
+
+    db = test_db()
+    try:
+        device = db.query(DigitalTwinDevice).filter_by(id=created.json()["id"]).one()
+        assert device.state == {"output": "idle"}
+    finally:
+        db.close()
+
+
 def test_active_emergency_stop_blocks_digital_twin_commands(client, test_db, monkeypatch):
     monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
     headers = {"Authorization": "Bearer test-token"}
@@ -730,6 +1101,7 @@ def test_active_emergency_stop_blocks_digital_twin_commands(client, test_db, mon
         "name": "Protected actuator",
         "kind": "actuator",
         "device_type": "relay",
+        "control_mode": "manual",
         "state": {"output": "idle"},
     })
     assert created.status_code == 200, created.text
@@ -766,14 +1138,187 @@ def test_active_emergency_stop_blocks_digital_twin_commands(client, test_db, mon
         db.close()
 
 
+def test_stale_digital_twin_device_cannot_accept_commands(client, test_db, monkeypatch):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "stale-actuator",
+        "name": "Stale actuator",
+        "kind": "actuator",
+        "device_type": "relay",
+        "control_mode": "manual",
+        "state": {"output": "idle"},
+    })
+    assert created.status_code == 200, created.text
+
+    db = test_db()
+    try:
+        device = db.query(DigitalTwinDevice).filter_by(id=created.json()["id"]).one()
+        device.last_updated = datetime.utcnow() - timedelta(minutes=6)
+        db.commit()
+    finally:
+        db.close()
+
+    response = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
+        headers=headers,
+        json={"command": "on"},
+    )
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == "Cannot control a device with stale data"
+
+    db = test_db()
+    try:
+        device = db.query(DigitalTwinDevice).filter_by(id=created.json()["id"]).one()
+        assert device.state["output"] == "idle"
+        assert "command" not in device.state
+    finally:
+        db.close()
+
+
+def test_interlocked_digital_twin_device_cannot_accept_commands(client, test_db, monkeypatch):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "interlocked-actuator",
+        "name": "Interlocked actuator",
+        "kind": "actuator",
+        "device_type": "relay",
+        "control_mode": "manual",
+        "state": {"output": "idle"},
+        "interlocked": True,
+        "interlock_reason": "Guard open",
+    })
+    assert created.status_code == 200, created.text
+    assert created.json()["interlocked"] is True
+    assert created.json()["interlock_reason"] == "Guard open"
+
+    response = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
+        headers=headers,
+        json={"command": "on"},
+    )
+    assert response.status_code == 423, response.text
+    assert response.json()["detail"] == "Device interlock is active: Guard open"
+
+    db = test_db()
+    try:
+        device = db.query(DigitalTwinDevice).filter_by(id=created.json()["id"]).one()
+        assert device.state["output"] == "idle"
+        assert device.interlocked is True
+        assert device.interlock_reason == "Guard open"
+        assert "command" not in device.state
+    finally:
+        db.close()
+
+
+def test_device_interlock_endpoint_persists_reason_and_blocks_commands(
+    client, test_db, monkeypatch
+):
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "managed-interlock-actuator",
+        "name": "Managed interlock actuator",
+        "kind": "actuator",
+        "device_type": "relay",
+        "control_mode": "manual",
+        "state": {"output": "idle"},
+    })
+    assert created.status_code == 200, created.text
+    device_id = created.json()["id"]
+
+    activated = client.put(
+        f"/api/v1/digital-twin/devices/{device_id}/interlock",
+        headers=headers,
+        json={"active": True, "reason": "Maintenance isolation"},
+    )
+    assert activated.status_code == 200, activated.text
+    assert activated.json()["interlocked"] is True
+    assert activated.json()["state"]["interlocked"] is True
+    assert activated.json()["interlock_reason"] == "Maintenance isolation"
+    assert activated.json()["interlock_updated_at"]
+
+    rejected_state_update = client.put(
+        f"/api/v1/digital-twin/devices/{device_id}",
+        headers=headers,
+        json={"state": {"output": "idle", "interlocked": False}},
+    )
+    assert rejected_state_update.status_code == 422
+    assert "dedicated interlock endpoint" in rejected_state_update.json()["detail"]
+
+    command = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/control",
+        headers=headers,
+        json={"command": "on"},
+    )
+    assert command.status_code == 423
+    assert command.json()["detail"] == "Device interlock is active: Maintenance isolation"
+
+    cleared = client.put(
+        f"/api/v1/digital-twin/devices/{device_id}/interlock",
+        headers=headers,
+        json={"active": False},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["interlocked"] is False
+    assert cleared.json()["interlock_reason"] is None
+
+    command = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/control",
+        headers=headers,
+        json={"command": "on", "confirmed": True},
+    )
+    assert command.status_code == 200, command.text
+
+
+def test_device_interlock_requires_a_reason_and_is_tenant_scoped(client, test_db, monkeypatch):
+    import jwt
+
+    from backend.config import settings
+
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "scoped-interlock-actuator",
+        "name": "Scoped interlock actuator",
+        "kind": "actuator",
+        "device_type": "relay",
+        "state": {"output": "idle"},
+    })
+    assert created.status_code == 200, created.text
+    device_id = created.json()["id"]
+
+    missing_reason = client.put(
+        f"/api/v1/digital-twin/devices/{device_id}/interlock",
+        headers=headers,
+        json={"active": True},
+    )
+    assert missing_reason.status_code == 422
+
+    other_tenant_token = jwt.encode(
+        {"sub": "admin@aegis.com", "user_id": 1, "tenant_id": 2, "role": "admin"},
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    other_tenant = client.put(
+        f"/api/v1/digital-twin/devices/{device_id}/interlock",
+        headers={"Authorization": f"Bearer {other_tenant_token}"},
+        json={"active": True, "reason": "Not owner"},
+    )
+    assert other_tenant.status_code == 404
+
+
 def test_unconfigured_hardware_adapter_fails_without_mutating_device(client, test_db, monkeypatch):
     monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    monkeypatch.setattr("backend.device_adapters.settings.physical_control_enabled", True)
     headers = {"Authorization": "Bearer test-token"}
     created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
         "device_id": "grpc-pump",
         "name": "gRPC Pump",
         "kind": "actuator",
         "device_type": "pump",
+        "control_mode": "manual",
         "state": {"output": "idle"},
     })
     assert created.status_code == 200, created.text
@@ -786,11 +1331,16 @@ def test_unconfigured_hardware_adapter_fails_without_mutating_device(client, tes
     )
     assert configured.status_code == 200, configured.text
     assert configured.json()["simulation_enabled"] is False
+    db = test_db()
+    device = db.query(DigitalTwinDevice).filter_by(id=device_id).one()
+    device.commissioned = True
+    db.commit()
+    db.close()
 
     response = client.post(
         f"/api/v1/digital-twin/devices/{device_id}/control",
         headers=headers,
-        json={"command": "on"},
+        json={"command": "on", "confirmed": True},
     )
     assert response.status_code == 503, response.text
 
@@ -811,9 +1361,12 @@ def test_configured_hardware_adapter_uses_common_device_control_route(
     from backend.device_adapters import AdapterRegistry, GrpcAdapter
 
     monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    monkeypatch.setattr("backend.device_adapters.settings.physical_control_enabled", True)
     registry = AdapterRegistry()
     registry.register(GrpcAdapter(
         lambda device_id: lambda request: SimpleNamespace(
+            command_id=request["command_id"],
+            device_id=request["device_id"],
             accepted=True,
             confirmed=True,
             message="fake hardware acknowledged",
@@ -827,16 +1380,22 @@ def test_configured_hardware_adapter_uses_common_device_control_route(
         "name": "Configured gRPC Pump",
         "kind": "actuator",
         "device_type": "pump",
+        "control_mode": "manual",
         "adapter_type": "grpc",
         "state": {"output": "idle"},
     })
     assert created.status_code == 200, created.text
     assert created.json()["simulation_enabled"] is False
+    db = test_db()
+    device = db.query(DigitalTwinDevice).filter_by(id=created.json()["id"]).one()
+    device.commissioned = True
+    db.commit()
+    db.close()
 
     response = client.post(
         f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
         headers=headers,
-        json={"command": "on"},
+        json={"command": "on", "confirmed": True},
     )
     assert response.status_code == 200, response.text
     state = response.json()["state"]
@@ -858,6 +1417,23 @@ def test_device_telemetry_uses_adapter_validation_and_persistent_twin_history(
     })
     assert created.status_code == 200, created.text
     device_id = created.json()["id"]
+
+    import jwt
+    from backend.config import settings
+
+    other_tenant_headers = {
+        "Authorization": "Bearer " + jwt.encode(
+            {"sub": "other-tenant", "tenant_id": 2, "role": "admin"},
+            settings.jwt_secret_key,
+            algorithm=settings.jwt_algorithm,
+        )
+    }
+    cross_tenant_response = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/telemetry",
+        headers=other_tenant_headers,
+        json={"value": 21.0, "unit": "C"},
+    )
+    assert cross_tenant_response.status_code == 404
 
     rejected = client.post(
         f"/api/v1/digital-twin/devices/{device_id}/telemetry",
@@ -882,10 +1458,113 @@ def test_device_telemetry_uses_adapter_validation_and_persistent_twin_history(
     assert response.status_code == 200, response.text
     assert response.json()["device"]["state"]["value"] == 22.5
 
+    canonical_response = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/telemetry",
+        headers=headers,
+        json={
+            "schemaVersion": 1,
+            "device": {
+                "deviceId": "temperature-01",
+                "tenantId": 1,
+                "kind": "sensor",
+                "deviceType": "temperature",
+            },
+            "metric": "temperature",
+            "value": 23.0,
+            "unit": "C",
+            "observedAt": "2026-10-26T12:05:00Z",
+            "timestampSource": "DEVICE_REPORTED",
+            "correlationId": "correlation-01",
+            "traceId": "trace-01",
+        },
+    )
+    assert canonical_response.status_code == 200, canonical_response.text
+    canonical_telemetry = canonical_response.json()["telemetry"]
+    assert canonical_telemetry["schema_version"] == 1
+    assert canonical_telemetry["timestamp_source"] == "device_reported"
+    assert canonical_telemetry["correlation_id"] == "correlation-01"
+    assert canonical_response.json()["device"]["state"]["value"] == 23.0
+
+    invalid_canonical = client.post(
+        f"/api/v1/digital-twin/devices/{device_id}/telemetry",
+        headers=headers,
+        json={
+            "schema_version": 2,
+            "device": {
+                "device_id": "temperature-01",
+                "tenant_id": 1,
+                "kind": "sensor",
+                "device_type": "temperature",
+            },
+            "metric": "temperature",
+            "value": 23.0,
+            "unit": "C",
+            "timestamp_source": "GATEWAY_RECEIVED",
+        },
+    )
+    assert invalid_canonical.status_code == 422
+
     db = test_db()
     try:
         samples = db.query(DigitalTwinTelemetry).filter_by(device_id=device_id).all()
-        assert len(samples) == 1
+        assert len(samples) == 2
         assert samples[0].snapshot["state"]["value"] == 22.5
+        assert samples[1].snapshot["state"]["value"] == 23.0
+    finally:
+        db.close()
+
+
+def test_telemetry_route_rechecks_adapter_identity_before_persisting(
+    client, test_db, monkeypatch
+):
+    from datetime import datetime, timezone
+
+    from backend.device_adapters import AdapterRegistry, DeviceTelemetry
+
+    monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
+    registry = AdapterRegistry()
+
+    class MisconfiguredAdapter:
+        adapter_type = "simulation"
+
+        def execute(self, command):
+            raise AssertionError("This test only exercises telemetry normalization")
+
+        def normalize_telemetry(self, device, payload):
+            return DeviceTelemetry(
+                device_id="different-device",
+                tenant_id=device.tenant_id,
+                zone_id=device.zone_id,
+                sensor_type="temperature",
+                value=22.0,
+                unit="C",
+                sampled_at=datetime.now(timezone.utc),
+            )
+
+    registry.register(MisconfiguredAdapter())
+    monkeypatch.setattr("backend.device_adapters.adapter_registry", registry)
+    monkeypatch.setattr("backend.routers.digital_twin.adapter_registry", registry)
+    headers = {"Authorization": "Bearer test-token"}
+    headers = {"Authorization": "Bearer test-token"}
+    created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
+        "device_id": "identity-checked-sensor",
+        "name": "Identity Checked Sensor",
+        "kind": "sensor",
+        "device_type": "temperature",
+    })
+    assert created.status_code == 200, created.text
+
+    response = client.post(
+        f"/api/v1/digital-twin/devices/{created.json()['id']}/telemetry",
+        headers=headers,
+        json={"value": 22.0, "unit": "C"},
+    )
+    assert response.status_code == 422, response.text
+
+    db = test_db()
+    try:
+        assert db.query(DigitalTwinTelemetry).filter_by(
+            device_id=created.json()["id"]
+        ).count() == 0
     finally:
         db.close()

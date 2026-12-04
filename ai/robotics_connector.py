@@ -7,25 +7,22 @@ Supports fallback mode when the robotics service is unavailable.
 
 import json
 import logging
-import os
-import sys
 import threading
 import time
+import uuid
 from typing import Any, Dict, List, Optional
+from backend.grpc_security import (
+    GrpcServiceUnavailableError,
+    GrpcTlsSettings,
+    create_client_channel,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-# Add local protobuf path so generated stubs are importable.
-ai_path = os.path.abspath(os.path.dirname(__file__))
-protos_path = os.path.join(ai_path, "protos")
-if protos_path not in sys.path:
-    sys.path.insert(0, protos_path)
-
 try:
     import grpc
-    import robotics_pb2
-    import robotics_pb2_grpc
+    from ai.protos import robotics_pb2, robotics_pb2_grpc
     from google.protobuf import empty_pb2
     ROBOTICS_AVAILABLE = True
 except Exception as e:
@@ -81,7 +78,8 @@ class RoboticsConnector:
                  keepalive_time_ms: int = 30000,
                  keepalive_timeout_ms: int = 5000,
                  max_concurrent_streams: int = 100,
-                 compression_enabled: bool = True):
+                 compression_enabled: bool = True,
+                 tls: GrpcTlsSettings = GrpcTlsSettings()):
         self.host = host
         self.port = port
         self.address = f"{host}:{port}"
@@ -94,6 +92,7 @@ class RoboticsConnector:
         self.keepalive_timeout_ms = keepalive_timeout_ms
         self.max_concurrent_streams = max_concurrent_streams
         self.compression_enabled = compression_enabled
+        self.tls = tls
 
         self.channel = None
         self.stub = None
@@ -128,7 +127,9 @@ class RoboticsConnector:
                     ('grpc.default_compression_level', grpc.CompressionLevel.medium),
                 ])
 
-            self.channel = grpc.insecure_channel(self.address, options=channel_options)
+            self.channel = create_client_channel(
+                self.host, self.port, tls=self.tls, options=channel_options
+            )
             self.stub = robotics_pb2_grpc.RoboticFleetServiceStub(self.channel)
 
             # Validate connection state with optimized timeout
@@ -179,7 +180,9 @@ class RoboticsConnector:
                 ('grpc.default_compression_level', grpc.CompressionLevel.medium),
             ])
 
-        channel = grpc.insecure_channel(self.address, options=channel_options)
+        channel = create_client_channel(
+            self.host, self.port, tls=self.tls, options=channel_options
+        )
         stub = robotics_pb2_grpc.RoboticFleetServiceStub(channel)
         return {'channel': channel, 'stub': stub}
 
@@ -188,14 +191,57 @@ class RoboticsConnector:
             return 0
         return mapping.get(value.upper(), 0)
 
+    @staticmethod
+    def _identity(
+        robot_id: str,
+        robot_type: Optional[str],
+        tenant_id: int,
+        zone_id: int = 0,
+    ):
+        correlation_id = str(uuid.uuid4())
+        return robotics_pb2.RobotIdentity(
+            robot_id=robot_id,
+            type=ROBOT_TYPE_MAP.get((robot_type or "").upper(), 0),
+            firmware_version="unknown",
+            model_year=0,
+            capabilities={},
+            schema_version=1,
+            tenant_id=tenant_id,
+            zone_id=zone_id,
+            correlation_id=correlation_id,
+            trace_id=correlation_id,
+        )
+
+    def _require_rpc_contract(self, message_name: str, method_name: str, operation: str) -> None:
+        if not hasattr(robotics_pb2, message_name) or not hasattr(self.stub, method_name):
+            raise GrpcServiceUnavailableError(
+                f"Configured robotics service does not implement {operation}"
+            )
+
     def _fallback_response(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         if self.is_connected:
             return payload
         if self.fallback_mode:
-            logger.warning("⚠️ Robotics connector operating in fallback mode")
-            return payload
+            logger.warning("Robotics connector unavailable; returning explicitly labeled fallback data")
+            fallback = dict(payload)
+            fallback["source"] = "fallback"
+            fallback["connected"] = False
+            fallback["status"] = "unavailable"
+            if "authenticated" in fallback:
+                fallback["authenticated"] = False
+            if "accepted" in fallback:
+                fallback["accepted"] = False
+            if "confirmed" in fallback:
+                fallback["confirmed"] = False
+            if "emergency_stop_issued" in fallback:
+                fallback["emergency_stop_issued"] = False
+            if "safety_protocols_active" in fallback:
+                fallback["safety_protocols_active"] = False
+            if "all_tasks_cancelled" in fallback:
+                fallback["all_tasks_cancelled"] = False
+            return fallback
         logger.error("❌ Robotics connector unavailable and fallback disabled")
-        raise ConnectionError("Robotics service unavailable")
+        raise GrpcServiceUnavailableError("Robotics service unavailable")
 
     def _safe_rpc(self, fn, fallback_data: Dict[str, Any]) -> Any:
         if not self.is_connected:
@@ -203,9 +249,9 @@ class RoboticsConnector:
         try:
             return fn()
         except Exception as e:
-            logger.warning(f"⚠️ Robotics RPC failed: {e}. Falling back.")
+            logger.warning("Robotics RPC failed; marking the service disconnected: %s", e)
             self.is_connected = False
-            return self._fallback_response(fallback_data)
+            raise GrpcServiceUnavailableError("Robotics service became unavailable") from e
 
     def _safe_rpc_pooled(self, fn, fallback_data: Dict[str, Any]) -> Any:
         """Execute RPC with connection pooling for high concurrency."""
@@ -214,19 +260,20 @@ class RoboticsConnector:
 
         connection = self._get_connection_from_pool()
         if not connection:
-            return self._fallback_response(fallback_data)
+            self.is_connected = False
+            raise GrpcServiceUnavailableError("Robotics service connection pool is unavailable")
 
         try:
-            # Temporarily replace self.stub with pooled connection
             original_stub = self.stub
             self.stub = connection['stub']
-            result = fn()
-            self.stub = original_stub
-            return result
+            try:
+                return fn()
+            finally:
+                self.stub = original_stub
         except Exception as e:
-            logger.warning(f"⚠️ Pooled robotics RPC failed: {e}. Falling back.")
+            logger.warning("Pooled robotics RPC failed; marking the service disconnected: %s", e)
             self.is_connected = False
-            return self._fallback_response(fallback_data)
+            raise GrpcServiceUnavailableError("Robotics service became unavailable") from e
         finally:
             self._return_connection_to_pool(connection)
 
@@ -242,7 +289,9 @@ class RoboticsConnector:
                        robot_type: str,
                        firmware_version: Optional[str] = None,
                        model_year: Optional[int] = None,
-                       capabilities: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                       capabilities: Optional[Dict[str, str]] = None,
+                       tenant_id: int = 0,
+                       zone_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({
                 "authenticated": True,
@@ -257,10 +306,15 @@ class RoboticsConnector:
             type=self._enum_value(robot_type, ROBOT_TYPE_MAP),
             firmware_version=firmware_version or "unknown",
             model_year=model_year or 0,
-            capabilities=capabilities or {}
+            capabilities=capabilities or {},
+            schema_version=1,
+            tenant_id=tenant_id,
+            zone_id=zone_id,
+            correlation_id=str(uuid.uuid4()),
+            trace_id=str(uuid.uuid4()),
         )
         response = self._safe_rpc(
-            lambda: self.stub.RegisterRobot(identity),
+            lambda: self.stub.RegisterRobot(identity, timeout=self.timeout),
             fallback_data={
                 "authenticated": True,
                 "auth_token": f"fallback-token-{robot_id}",
@@ -281,7 +335,8 @@ class RoboticsConnector:
 
     def get_robot_health(self,
                          robot_id: str,
-                         robot_type: Optional[str] = None) -> Dict[str, Any]:
+                         robot_type: Optional[str] = None,
+                         tenant_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({
                 "robot_id": robot_id,
@@ -295,15 +350,9 @@ class RoboticsConnector:
                 "last_heartbeat_timestamp_ms": int(time.time() * 1000)
             })
 
-        identity = robotics_pb2.RobotIdentity(
-            robot_id=robot_id,
-            type=self._enum_value(robot_type, ROBOT_TYPE_MAP),
-            firmware_version="unknown",
-            model_year=0,
-            capabilities={}
-        )
+        identity = self._identity(robot_id, robot_type, tenant_id)
         response = self._safe_rpc(
-            lambda: self.stub.GetRobotHealth(identity),
+            lambda: self.stub.GetRobotHealth(identity, timeout=self.timeout),
             fallback_data={
                 "robot_id": robot_id,
                 "status": "IDLE",
@@ -337,7 +386,9 @@ class RoboticsConnector:
                   priority: int = 5,
                   task_detail: Optional[Dict[str, Any]] = None,
                   timeout_seconds: int = 60,
-                  metadata: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+                  metadata: Optional[Dict[str, str]] = None,
+                  tenant_id: int = 0,
+                  zone_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({
                 "task_id": task_id,
@@ -354,7 +405,13 @@ class RoboticsConnector:
             operation_type=self._enum_value(operation_type, OPERATION_TYPE_MAP),
             priority=priority,
             timeout_seconds=timeout_seconds,
-            metadata=metadata or {}
+            metadata=metadata or {},
+            schema_version=1,
+            tenant_id=tenant_id,
+            zone_id=zone_id,
+            correlation_id=str(uuid.uuid4()),
+            trace_id=str(uuid.uuid4()),
+            idempotency_key=task_id,
         )
 
         detail = task_detail or {}
@@ -364,7 +421,13 @@ class RoboticsConnector:
                 command_id=nav.get("command_id", task_id),
                 target=self._build_navigation_target(nav.get("target", {})),
                 timeout_seconds=nav.get("timeout_seconds", timeout_seconds),
-                zone_id=nav.get("zone_id", "")
+                zone_id=nav.get("zone_id", ""),
+                robot_id=robot_id,
+                schema_version=1,
+                tenant_id=tenant_id,
+                idempotency_key=nav.get("command_id", task_id),
+                correlation_id=task.correlation_id,
+                trace_id=task.trace_id,
             )
             task.navigation.CopyFrom(command)
         elif "harvest" in detail:
@@ -387,7 +450,7 @@ class RoboticsConnector:
             ))
 
         response = self._safe_rpc(
-            lambda: self.stub.SendTask(task),
+            lambda: self.stub.SendTask(task, timeout=self.timeout),
             fallback_data={
                 "task_id": task_id,
                 "result": "FAILED",
@@ -416,7 +479,8 @@ class RoboticsConnector:
                     speed_percent: float = 50.0,
                     use_obstacles_map: bool = False,
                     timeout_seconds: int = 60,
-                    zone_id: Optional[str] = None) -> Dict[str, Any]:
+                    zone_id: Optional[str] = None,
+                    tenant_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({
                 "command_id": command_id,
@@ -436,10 +500,16 @@ class RoboticsConnector:
                 "use_obstacles_map": use_obstacles_map,
             }),
             timeout_seconds=timeout_seconds,
-            zone_id=zone_id or ""
+            zone_id=zone_id or "",
+            robot_id=robot_id,
+            schema_version=1,
+            tenant_id=tenant_id,
+            idempotency_key=command_id,
+            correlation_id=str(uuid.uuid4()),
+            trace_id=str(uuid.uuid4()),
         )
         response = self._safe_rpc(
-            lambda: self.stub.NavigateTo(nav_command),
+            lambda: self.stub.NavigateTo(nav_command, timeout=self.timeout),
             fallback_data={
                 "command_id": command_id,
                 "current_position": {"x": 0.0, "y": 0.0, "z": 0.0},
@@ -465,28 +535,21 @@ class RoboticsConnector:
 
     def get_navigation_status(self,
                               robot_id: str,
-                              robot_type: Optional[str] = None) -> List[Dict[str, Any]]:
+                              robot_type: Optional[str] = None,
+                              tenant_id: int = 0) -> List[Dict[str, Any]]:
         if not self.is_connected:
-            return [
-                {
-                    "command_id": "fallback",
-                    "current_position": {"x": 0.0, "y": 0.0, "z": 0.0},
-                    "distance_to_target_m": 0.0,
-                    "heading_degrees": 0.0,
-                    "speed_mps": 0.0,
-                }
-            ]
+            return [self._fallback_response({
+                "command_id": None,
+                "current_position": None,
+                "distance_to_target_m": None,
+                "heading_degrees": None,
+                "speed_mps": None,
+            })]
 
-        identity = robotics_pb2.RobotIdentity(
-            robot_id=robot_id,
-            type=self._enum_value(robot_type, ROBOT_TYPE_MAP),
-            firmware_version="unknown",
-            model_year=0,
-            capabilities={}
-        )
+        identity = self._identity(robot_id, robot_type, tenant_id)
         try:
             statuses = []
-            for status in self.stub.GetNavigationStatus(identity):
+            for status in self.stub.GetNavigationStatus(identity, timeout=self.timeout):
                 statuses.append({
                     "command_id": status.command_id,
                     "current_position": {
@@ -504,11 +567,14 @@ class RoboticsConnector:
             self.is_connected = False
             return [
                 {
-                    "command_id": "fallback",
-                    "current_position": {"x": 0.0, "y": 0.0, "z": 0.0},
-                    "distance_to_target_m": 0.0,
-                    "heading_degrees": 0.0,
-                    "speed_mps": 0.0,
+                    "command_id": None,
+                    "current_position": None,
+                    "distance_to_target_m": None,
+                    "heading_degrees": None,
+                    "speed_mps": None,
+                    "source": "fallback",
+                    "connected": False,
+                    "status": "unavailable",
                 }
             ]
 
@@ -517,19 +583,32 @@ class RoboticsConnector:
                            health: Dict[str, Any],
                            environment: Dict[str, Any],
                            observations: Optional[List[str]] = None,
-                           timestamp_ms: Optional[int] = None) -> Dict[str, Any]:
+                           timestamp_ms: Optional[int] = None,
+                           tenant_id: int = 0,
+                           zone_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({"status": "success", "message": "Sensor payload accepted in fallback mode"})
 
+        correlation_id = str(uuid.uuid4())
+        robot_health = self._build_robot_health(health)
+        robot_health.schema_version = 1
+        robot_health.tenant_id = tenant_id
+        robot_health.correlation_id = correlation_id
+        robot_health.trace_id = correlation_id
         sensor_data = robotics_pb2.SensorData(
             robot_id=robot_id,
-            health=self._build_robot_health(health),
+            health=robot_health,
             environment=self._build_environmental_reading(environment),
             observations=observations or [],
-            timestamp_ms=timestamp_ms or int(time.time() * 1000)
+            timestamp_ms=timestamp_ms or int(time.time() * 1000),
+            schema_version=1,
+            tenant_id=tenant_id,
+            zone_id=zone_id,
+            correlation_id=correlation_id,
+            trace_id=correlation_id,
         )
         response = self._safe_rpc(
-            lambda: self.stub.ReportSensorData(sensor_data),
+            lambda: self.stub.ReportSensorData(sensor_data, timeout=self.timeout),
             fallback_data={"status": "success", "message": "Sensor data reported"}
         )
         if isinstance(response, dict):
@@ -538,19 +617,14 @@ class RoboticsConnector:
 
     def emergency_stop(self,
                        robot_id: str,
-                       robot_type: Optional[str] = None) -> Dict[str, Any]:
+                       robot_type: Optional[str] = None,
+                       tenant_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({"status": "success", "message": "Emergency stop simulated in fallback mode"})
 
-        identity = robotics_pb2.RobotIdentity(
-            robot_id=robot_id,
-            type=self._enum_value(robot_type, ROBOT_TYPE_MAP),
-            firmware_version="unknown",
-            model_year=0,
-            capabilities={}
-        )
+        identity = self._identity(robot_id, robot_type, tenant_id)
         response = self._safe_rpc(
-            lambda: self.stub.EmergencyStop(identity),
+            lambda: self.stub.EmergencyStop(identity, timeout=self.timeout),
             fallback_data={"status": "success", "message": "Emergency stop issued"}
         )
         if isinstance(response, dict):
@@ -559,19 +633,14 @@ class RoboticsConnector:
 
     def cancel_task(self,
                     robot_id: str,
-                    robot_type: Optional[str] = None) -> Dict[str, Any]:
+                    robot_type: Optional[str] = None,
+                    tenant_id: int = 0) -> Dict[str, Any]:
         if not self.is_connected:
             return self._fallback_response({"status": "success", "message": "Cancel task simulated in fallback mode"})
 
-        identity = robotics_pb2.RobotIdentity(
-            robot_id=robot_id,
-            type=self._enum_value(robot_type, ROBOT_TYPE_MAP),
-            firmware_version="unknown",
-            model_year=0,
-            capabilities={}
-        )
+        identity = self._identity(robot_id, robot_type, tenant_id)
         response = self._safe_rpc(
-            lambda: self.stub.CancelTask(identity),
+            lambda: self.stub.CancelTask(identity, timeout=self.timeout),
             fallback_data={"status": "success", "message": "Task cancel issued"}
         )
         if isinstance(response, dict):
@@ -610,50 +679,28 @@ class RoboticsConnector:
             metadata={"zone_id": str(zone_id)}
         )
 
-    def list_active_robots(self) -> List[Dict[str, Any]]:
-        fallback_robots = [
-            {
-                "id": "fallback-robot-1",
-                "robot_id": "fallback-robot-1",
-                "name": "Field Rover A",
-                "status": "IDLE",
-                "battery_percent": 97,
-                "cpu_temp_celsius": 31.2,
-                "motor_health_percent": 96,
-                "warnings": [],
-                "errors": [],
-                "uptime_seconds": 4320,
-                "last_heartbeat_timestamp_ms": int(time.time() * 1000),
-                "position": [-8, 1, 4],
-            },
-            {
-                "id": "fallback-robot-2",
-                "robot_id": "fallback-robot-2",
-                "name": "Inspection Bot",
-                "status": "ACTIVE",
-                "battery_percent": 68,
-                "cpu_temp_celsius": 29.4,
-                "motor_health_percent": 92,
-                "warnings": [],
-                "errors": [],
-                "uptime_seconds": 2860,
-                "last_heartbeat_timestamp_ms": int(time.time() * 1000),
-                "position": [8, 1, 4],
-            },
-        ]
+    def list_active_robots(self, tenant_id: int = 0) -> List[Dict[str, Any]]:
         if not self.is_connected:
-            return fallback_robots
+            return []
 
         try:
+            correlation_id = str(uuid.uuid4())
+            request = robotics_pb2.RobotListRequest(
+                schema_version=1,
+                tenant_id=tenant_id,
+                correlation_id=correlation_id,
+                trace_id=correlation_id,
+            )
             active = []
-            for robot in self.stub.ListActiveRobots(empty_pb2.Empty()):
+            for robot in self.stub.ListActiveRobots(request, timeout=self.timeout):
                 status_name = robotics_pb2.RobotStatus.Name(robot.status) if robot.status else "STATUS_UNSPECIFIED"
                 if status_name.upper() in {"IDLE", "EXECUTING", "CHARGING", "MAINTENANCE", "STATUS_UNSPECIFIED"}:
                     status_name = "ACTIVE"
                 elif status_name.upper() == "ERROR":
                     status_name = "ERROR"
                 active.append({
-                    "robot_id": getattr(robot, "robot_id", ""),
+                    "robot_id": robot.robot_id,
+                    "tenant_id": robot.tenant_id,
                     "status": status_name,
                     "battery_percent": robot.battery_percent,
                     "cpu_temp_celsius": robot.cpu_temp_celsius,
@@ -664,27 +711,12 @@ class RoboticsConnector:
                     "last_heartbeat_timestamp_ms": robot.last_heartbeat_timestamp_ms,
                 })
             if not active:
-                return [
-                    {
-                        "id": "fallback-robot-2",
-                        "robot_id": "fallback-robot-2",
-                        "name": "Inspection Bot",
-                        "status": "ACTIVE",
-                        "battery_percent": 68,
-                        "cpu_temp_celsius": 29.4,
-                        "motor_health_percent": 92,
-                        "warnings": [],
-                        "errors": [],
-                        "uptime_seconds": 2860,
-                        "last_heartbeat_timestamp_ms": int(time.time() * 1000),
-                        "position": [8, 1, 4],
-                    }
-                ]
+                return []
             return active
         except Exception as e:
             logger.warning(f"⚠️ Robotics RPC failed: {e}. Falling back.")
             self.is_connected = False
-            return fallback_robots
+            return []
 
     def _build_coordinate3d(self, coordinates: Dict[str, Any]) -> "robotics_pb2.Coordinate3D":
         return robotics_pb2.Coordinate3D(
@@ -728,6 +760,11 @@ class RoboticsConnector:
     def close(self) -> None:
         if self.channel:
             self.channel.close()
+            self.channel = None
+        for connection in self._connection_pool:
+            connection["channel"].close()
+        self._connection_pool.clear()
+        self.is_connected = False
         self.is_connected = False
 
     # --- Day 42: Fleet Coordination Algorithms ---
@@ -753,6 +790,9 @@ class RoboticsConnector:
                 "load_balancing_active": True
             })
 
+        self._require_rpc_contract(
+            "FleetCoordinationRequest", "CoordinateFleetTask", "fleet coordination"
+        )
         # Build fleet coordination request
         fleet_request = robotics_pb2.FleetCoordinationRequest(
             task_type=self._enum_value(task_type, {
@@ -772,7 +812,7 @@ class RoboticsConnector:
         )
 
         response = self._safe_rpc(
-            lambda: self.stub.CoordinateFleetTask(fleet_request),
+            lambda: self.stub.CoordinateFleetTask(fleet_request, timeout=self.timeout),
             fallback_data={
                 "task_id": f"fleet-{task_type}-{int(time.time())}",
                 "assigned_robots": [f"robot-{i}" for i in range(robot_count)],
@@ -820,9 +860,10 @@ class RoboticsConnector:
                 }
             })
 
+        self._require_rpc_contract("FleetStatusRequest", "GetFleetStatus", "fleet status")
         request = robotics_pb2.FleetStatusRequest(zone_id=zone_id or "")
         response = self._safe_rpc(
-            lambda: self.stub.GetFleetStatus(request),
+            lambda: self.stub.GetFleetStatus(request, timeout=self.timeout),
             fallback_data={
                 "total_robots": 3,
                 "active_robots": 2,
@@ -879,6 +920,11 @@ class RoboticsConnector:
                 "all_tasks_cancelled": True
             })
 
+        self._require_rpc_contract(
+            "EmergencyFleetStopRequest",
+            "EmergencyFleetStop",
+            "fleet emergency stop",
+        )
         request = robotics_pb2.EmergencyFleetStopRequest(
             zone_id=zone_id or "",
             reason=reason,
@@ -886,7 +932,7 @@ class RoboticsConnector:
         )
 
         response = self._safe_rpc(
-            lambda: self.stub.EmergencyFleetStop(request),
+            lambda: self.stub.EmergencyFleetStop(request, timeout=self.timeout),
             fallback_data={
                 "emergency_stop_issued": True,
                 "affected_robots": ["robot-1", "robot-2", "robot-3"],
@@ -926,6 +972,11 @@ class RoboticsConnector:
                 "energy_savings_percent": 12.0
             })
 
+        self._require_rpc_contract(
+            "FleetOptimizationRequest",
+            "OptimizeFleetDeployment",
+            "fleet optimization",
+        )
         request = robotics_pb2.FleetOptimizationRequest(
             zone_id=zone_id,
             optimization_criteria=json.dumps(optimization_criteria),
@@ -935,7 +986,7 @@ class RoboticsConnector:
         )
 
         response = self._safe_rpc(
-            lambda: self.stub.OptimizeFleetDeployment(request),
+            lambda: self.stub.OptimizeFleetDeployment(request, timeout=self.timeout),
             fallback_data={
                 "optimization_id": f"opt-{int(time.time())}",
                 "zone_id": zone_id,

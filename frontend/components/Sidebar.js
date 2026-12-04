@@ -185,18 +185,18 @@ export default function Sidebar() {
                 const Icon = item.icon;
                 const isActive = router.pathname === item.path;
                 return (
-                  <Link key={item.name} href={item.path} legacyBehavior>
-                    <a
-                      className={`flex items-center gap-3 rounded-2xl px-4 py-3 text-sm transition-all duration-200 whitespace-nowrap ${
-                        isActive ? 'bg-slate-900 text-white ring-1 ring-aegis-primary' : 'text-aegis-text hover:bg-slate-800 hover:text-aegis-primary'
-                      }`}
-                      onClick={() => setMobileOpen(false)}
-                      ref={(el) => (itemRefs.current[item.path] = el)}
-                      data-active={isActive}
-                    >
-                      <Icon className="h-4 w-4 shrink-0" />
-                      {item.name}
-                    </a>
+                  <Link
+                    key={item.name}
+                    href={item.path}
+                    className={`flex items-center gap-3 rounded-2xl px-4 py-3 text-sm transition-all duration-200 whitespace-nowrap ${
+                      isActive ? 'bg-slate-900 text-white ring-1 ring-aegis-primary' : 'text-aegis-text hover:bg-slate-800 hover:text-aegis-primary'
+                    }`}
+                    onClick={() => setMobileOpen(false)}
+                    ref={(el) => (itemRefs.current[item.path] = el)}
+                    data-active={isActive}
+                  >
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {item.name}
                   </Link>
                 );
               })}
@@ -344,16 +344,16 @@ export default function Sidebar() {
             const Icon = item.icon;
             const isActive = router.pathname === item.path;
             return (
-              <Link key={item.name} href={item.path} legacyBehavior>
-                <a
-                  className={`flex items-center gap-3 rounded-2xl px-4 py-3 text-sm transition-all duration-200 whitespace-nowrap ${
-                    isActive ? 'bg-slate-900 text-white ring-1 ring-aegis-primary' : 'text-aegis-text hover:bg-slate-800 hover:text-aegis-primary'
-                  }`}
-                  ref={(el) => (itemRefs.current[item.path] = el)}
-                >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {item.name}
-                </a>
+              <Link
+                key={item.name}
+                href={item.path}
+                className={`flex items-center gap-3 rounded-2xl px-4 py-3 text-sm transition-all duration-200 whitespace-nowrap ${
+                  isActive ? 'bg-slate-900 text-white ring-1 ring-aegis-primary' : 'text-aegis-text hover:bg-slate-800 hover:text-aegis-primary'
+                }`}
+                ref={(el) => (itemRefs.current[item.path] = el)}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                {item.name}
               </Link>
             );
           })}

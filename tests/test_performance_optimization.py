@@ -5,6 +5,7 @@ Load testing for concurrent robotic operations and gRPC performance validation.
 """
 
 import asyncio
+import os
 import time
 import statistics
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -304,6 +305,22 @@ class TestPerformanceOptimization:
     """Performance optimization and load testing suite."""
 
     @pytest.fixture
+    def robotics_service_available(self):
+        if os.environ.get("AEGIS_RUN_ROBOTICS_LOAD_TESTS") != "1":
+            pytest.skip(
+                "Set AEGIS_RUN_ROBOTICS_LOAD_TESTS=1 only for a dedicated simulation gRPC service"
+            )
+        if settings.physical_control_enabled:
+            pytest.skip("Robotics load tests are disabled when physical control is enabled")
+
+        from backend.routers.robotics import get_robotics_connector
+
+        if not get_robotics_connector().is_connected:
+            pytest.skip(
+                "Robotics load tests require a connected robotics gRPC service"
+            )
+
+    @pytest.fixture
     def load_tester(self, client, test_db):
         """Create a load test runner for testing using the FastAPI test client and test database."""
         return LoadTestRunner(
@@ -330,7 +347,9 @@ class TestPerformanceOptimization:
         # Health check should return quickly regardless of connection status
         assert isinstance(health_status, bool)
 
-    def test_concurrent_robotics_operations(self, load_tester):
+    def test_concurrent_robotics_operations(
+        self, robotics_service_available, load_tester
+    ):
         """Test concurrent robotics API operations under load."""
         # Run a shorter test for unit testing
         load_tester.duration_seconds = 10
@@ -344,7 +363,7 @@ class TestPerformanceOptimization:
         assert metrics["p95_response_time_ms"] < 10000, f"P95 response time too high: {metrics['p95_response_time_ms']:.1f}ms"
 
     @pytest.mark.slow
-    def test_full_load_test(self, load_tester):
+    def test_full_load_test(self, robotics_service_available, load_tester):
         """Run full load test with configured parameters."""
         metrics = load_tester.run_load_test()
 

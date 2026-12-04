@@ -7,6 +7,9 @@ let socket = null;
 
 export const initializeSocket = (token, url) => {
   if (socket) {
+    if (socket.connected && socket.auth.token !== token) {
+      socket.disconnect();
+    }
     socket.auth = { token };
     if (!socket.connected && !socket.active) {
       socket.connect();

@@ -5,82 +5,65 @@
 # Enables: Compliance framework research, audit script generation, data analysis
 #
 # Date: March 19, 2026
-# Status: Production-ready implementation file
+# Status: Versioned client; live interoperability requires a compatible kernel
 
 import json
 import threading
 import uuid
 import logging
 import time
-from typing import Callable, Dict, Optional, Any, List
-from queue import Queue
+from typing import Dict, Optional, Any, List
+from queue import Empty, Queue
 from datetime import datetime
-
-import sys
-import os
+from backend.grpc_security import GrpcTlsSettings, create_client_channel
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
-# Add Vryndara SDK and local protobuf definitions to path
-vryndara_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '../../Vryndara'))
-ai_path = os.path.abspath(os.path.dirname(__file__))
-local_protos_path = os.path.join(ai_path, 'protos')
-if vryndara_path not in sys.path:
-    sys.path.insert(0, vryndara_path)
-if ai_path not in sys.path:
-    sys.path.insert(0, ai_path)
-if local_protos_path not in sys.path:
-    sys.path.insert(0, local_protos_path)
+import grpc
+from ai.protos import vryndara_pb2, vryndara_pb2_grpc
 
-# Conditional import with fallback
-try:
-    import grpc
-    from protos import vryndara_pb2, vryndara_pb2_grpc
-    VRYNDARA_AVAILABLE = True
-except Exception as e:
-    logger.warning(f"Vryndara protobuf import failed: {e}. Operating in offline mode.")
-    VRYNDARA_AVAILABLE = False
-    grpc = None
 
-    class vryndara_pb2:
-        class AgentInfo: pass
-        class Signal: pass
-        class Ack: pass
-        class RoboticCommand: pass
-        class SensorTelemetry: pass
-        class SpatialRequest: pass
-        class HologramCommand: pass
-        class NodeHeartbeat: pass
-        class WorkflowStep: pass
-        class WorkflowRequest: pass
-        class ChatMessage: pass
-        class ChatRequest: pass
-        class ChatResponse: pass
-        class ChatStreamChunk: pass
+class VryndaraUnavailableError(RuntimeError):
+    """The Vryndara kernel cannot accept or complete this request."""
 
-    class vryndara_pb2_grpc:
-        class KernelStub: pass
+
+class VryndaraRequestError(RuntimeError):
+    """The Vryndara kernel rejected a request or returned an invalid response."""
 
 # ═══════════════════════════════════════════════════════════════════
 # VRYNDARA CONNECTOR FOR AEGIS
 # ═══════════════════════════════════════════════════════════════════
 
 class VryndaraConnector:
+    SYNCHRONOUS_AGENT_IDS = {
+        "researcher-1",
+        "coder-alpha",
+        "Kernel-Orchestrator",
+        "media-director",
+    }
+
+    AGENT_IDS = {
+        "researcher-agent": "researcher-1",
+        "researcher-1": "researcher-1",
+        "coder-1": "coder-alpha",
+        "brain-1": "Kernel-Orchestrator",
+        "media-director": "media-director",
+    }
+
     """
     Synchronous wrapper around gRPC client for Aegis audit operations.
     
-    Handles all communication with Vryndara agents:
+    Handles communication with Vryndara agents:
     - Researcher Agent: Compliance framework research
     - Coder Agent: Generate audit validation scripts
     - Brain Agent: Data analysis and decision support
+    - Media Director: Screenplay generation only; no video rendering
     
     Features:
-    - Async request/response via threading
-    - Request timeout handling with retry
-    - JSON serialization for all payloads
-    - Fallback to local mode if kernel unavailable
-    - Complete audit trail logging
+    - Correlated request/response over the checked-in Vryndara gRPC contract
+    - Bounded request deadlines and listener reconnects
+    - Explicit errors instead of fabricated offline results
     
     Example:
         connector = VryndaraConnector(
@@ -100,26 +83,35 @@ class VryndaraConnector:
             check_type="data_processing_agreement"
         )
     """
+    MAX_REQUEST_TIMEOUT_SECONDS = 120.0
     
     def __init__(self, 
                  app_id: str = "aegis-audit-engine",
                  kernel_address: str = "localhost:50051",
                  fallback_mode: bool = True,
-                 timeout: float = 5.0):
+                 timeout: float = 5.0,
+                 tls: GrpcTlsSettings = GrpcTlsSettings()):
         """
         Initialize Vryndara connector for Aegis.
         
         Args:
             app_id: Unique identifier for Aegis in Vryndara
             kernel_address: Vryndara kernel address (host:port)
-            fallback_mode: If True, provide basic responses if kernel unavailable
+            fallback_mode: Kept for settings compatibility; unavailable results
+                are never synthesized.
         """
         
         self.app_id = app_id
         self.kernel_address = kernel_address
         self.fallback_mode = fallback_mode
         self.timeout = timeout
+        self.tls = tls
         self.is_connected = False
+        self._closed = threading.Event()
+        self._state_lock = threading.Lock()
+        self._response_lock = threading.Lock()
+        self._subscription_ready = threading.Event()
+        self._subscription_call = None
         
         # gRPC connection
         self.channel = None
@@ -127,107 +119,196 @@ class VryndaraConnector:
         
         # Response queues for each request ID
         self.response_queues: Dict[str, Queue] = {}
+        self._listener_thread: threading.Thread | None = None
         
         logger.info(f"✅ VryndaraConnector initialized: {app_id} → {kernel_address}")
         
         # Initialize gRPC connection
         self._init_grpc()
         
-        # Start listener thread in background
-        self._start_listener()
+        if self.stub is not None:
+            self._start_listener()
     
     def _init_grpc(self):
         """Initialize gRPC connection to Vryndara kernel."""
-        if not VRYNDARA_AVAILABLE:
-            logger.warning("⚠️ Vryndara protobuf not available - operating in offline mode")
-            self.is_connected = False
-            return
-            
         try:
-            self.channel = grpc.insecure_channel(self.kernel_address)
+            host, port = self.kernel_address.rsplit(":", 1)
+            self.channel = create_client_channel(host, int(port), tls=self.tls)
             self.stub = vryndara_pb2_grpc.KernelStub(self.channel)
-            
-            # Test connection by registering
-            info = vryndara_pb2.AgentInfo(
-                id=self.app_id,
-                capabilities=["audit.research", "audit.analysis", "audit.code_generation"]
-            )
-            self.stub.Register(info, timeout=self.timeout)
-            self.is_connected = True
+            self.is_connected = self._register_agent()
+            if not self.is_connected:
+                raise VryndaraUnavailableError("Vryndara kernel rejected agent registration")
             logger.info(f"✅ Connected to Vryndara kernel at {self.kernel_address}")
-        except Exception as e:
-            logger.error(f"❌ Failed to initialize gRPC: {e}")
+        except (grpc.RpcError, ValueError, VryndaraUnavailableError) as e:
+            logger.warning("Vryndara connection failed at %s: %s", self.kernel_address, e)
             self.is_connected = False
+
+    def _agent_info(self):
+        return vryndara_pb2.AgentInfo(
+            id=self.app_id,
+            capabilities=[
+                "audit.research",
+                "audit.analysis",
+                "audit.code_generation",
+                "media.screenplay",
+            ],
+            status="active",
+            schema_version="v1",
+        )
+
+    def _register_agent(self) -> bool:
+        if self.stub is None:
+            return False
+        acknowledgement = self.stub.Register(self._agent_info(), timeout=self.timeout)
+        if not acknowledgement.success:
+            logger.warning("Vryndara registration rejected: %s", acknowledgement.error)
+            return False
+        return True
     
     def _start_listener(self):
         """Start gRPC listener in background thread."""
         
         def listener_thread():
-            try:
-                if not self.is_connected:
-                    logger.warning("⚠️ Not connected to Vryndara - skipping listener")
-                    return
-                
-                # Subscribe to agent-specific messages
-                info = vryndara_pb2.AgentInfo(id=self.app_id)
-                for signal in self.stub.Subscribe(info):
-                    # Route response to appropriate queue
-                    if signal.id in self.response_queues:
-                        self.response_queues[signal.id].put(signal)
-                
-                self.is_connected = True
-                logger.info("📡 Vryndara kernel listener connected")
-            except Exception as e:
-                logger.warning(f"⚠️ Vryndara kernel listener error: {e}")
-        
-        thread = threading.Thread(target=listener_thread, daemon=True)
-        thread.start()
+            retry_delay = 0.25
+            while not self._closed.is_set():
+                stub = self.stub
+                if stub is None:
+                    self._closed.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 5.0)
+                    continue
+                try:
+                    if not self.is_connected and not self._register_agent():
+                        raise VryndaraUnavailableError("Vryndara agent registration failed")
+                    call = stub.Subscribe(self._agent_info())
+                    with self._state_lock:
+                        self._subscription_call = call
+                        self.is_connected = True
+                    retry_delay = 0.25
+                    for signal in call:
+                        if signal.type == "SUBSCRIBED":
+                            self._subscription_ready.set()
+                            continue
+                        with self._response_lock:
+                            response_key = signal.correlation_id or signal.id
+                            response_queue = self.response_queues.get(response_key)
+                        if response_queue is not None:
+                            response_queue.put(signal)
+                    if not self._closed.is_set():
+                        logger.warning("Vryndara subscription ended; reconnecting")
+                except (grpc.RpcError, VryndaraUnavailableError) as exc:
+                    if not self._closed.is_set():
+                        logger.warning("Vryndara subscription failed: %s", exc)
+                finally:
+                    with self._state_lock:
+                        self._subscription_call = None
+                        self._subscription_ready.clear()
+                        if not self._closed.is_set():
+                            self.is_connected = False
+                if not self._closed.is_set():
+                    self._closed.wait(retry_delay)
+                    retry_delay = min(retry_delay * 2, 5.0)
+
+        self._listener_thread = threading.Thread(
+            target=listener_thread,
+            name=f"vryndara-listener-{self.app_id}",
+            daemon=True,
+        )
+        self._listener_thread.start()
     
     def _send_request_and_wait(self,
                                agent_id: str,
                                payload: Dict[str, Any],
                                timeout: int = 30,
-                               fallback_data: Optional[Dict] = None) -> Optional[Dict[str, Any]]:
+                               tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """Send a request to an agent and wait for response."""
-        
-        if not self.is_connected and not self.fallback_mode:
-            logger.error("❌ Not connected to Vryndara and fallback mode disabled")
-            return None
-        
-        if not self.is_connected:
-            logger.warning(f"⚠️ Using fallback mode for {agent_id}")
-            return fallback_data or {}
-        
+        if timeout <= 0:
+            raise ValueError("timeout must be positive")
+        request_timeout = min(float(timeout), self.MAX_REQUEST_TIMEOUT_SECONDS)
+        if not self.is_connected or self.stub is None:
+            raise VryndaraUnavailableError("Vryndara kernel is disconnected")
+        if not self._subscription_ready.wait(timeout=min(self.timeout, request_timeout)):
+            raise VryndaraUnavailableError("Vryndara response subscription is not ready")
+
+        request_id = str(uuid.uuid4())
+        target_agent_id = self.AGENT_IDS.get(agent_id)
+        if target_agent_id is None:
+            raise VryndaraRequestError(f"Vryndara agent {agent_id!r} is not configured")
+        task = payload.get("query") or payload.get("task") or json.dumps(payload, sort_keys=True)
+        prompt = (
+            f"Aegis task: {payload.get('context', {}).get('task_type', 'analysis')}\n"
+            f"Tenant ID: {tenant_id if tenant_id is not None else 'unspecified'}\n"
+            f"Input: {task}\n"
+            f"Context: {json.dumps(payload, sort_keys=True)}\n"
+            "Return only the requested result. Do not claim physical actions were performed."
+        )
+        response_queue: Queue = Queue(maxsize=1)
+        with self._response_lock:
+            self.response_queues[request_id] = response_queue
         try:
-            request_id = str(uuid.uuid4())
-            self.response_queues[request_id] = Queue()
-            
             signal = vryndara_pb2.Signal(
                 id=request_id,
                 source_agent_id=self.app_id,
-                target_agent_id=agent_id,
-                type="AUDIT_REQUEST",
-                payload=json.dumps(payload),
-                timestamp=int(time.time() * 1000)
+                target_agent_id=target_agent_id,
+                type="TASK_REQUEST",
+                payload=prompt,
+                timestamp=int(time.time() * 1000),
+                schema_version="v1",
+                tenant_id=tenant_id if tenant_id is not None else 0,
+                correlation_id=request_id,
+                trace_id=request_id,
             )
-            
-            # Send request
-            self.stub.Publish(signal, timeout=min(timeout, self.timeout))
-            logger.info(f"📤 Sent request to {agent_id}")
-            
-            # Wait for response with timeout
+            publish_timeout = (
+                request_timeout
+                if target_agent_id in self.SYNCHRONOUS_AGENT_IDS
+                else min(request_timeout, self.timeout)
+            )
+            acknowledgement = self.stub.Publish(signal, timeout=publish_timeout)
+            if not acknowledgement.success:
+                raise VryndaraRequestError(
+                    f"Vryndara rejected the request: {acknowledgement.error or 'no reason given'}"
+                )
+            if target_agent_id == "Kernel-Orchestrator":
+                content = acknowledgement.error.strip()
+                if not content:
+                    raise VryndaraRequestError("Vryndara kernel returned an empty analysis")
+                return {"content": content, "status": "completed"}
             try:
-                response = self.response_queues[request_id].get(timeout=timeout)
+                response = response_queue.get(timeout=request_timeout)
+            except Empty as exc:
+                raise VryndaraUnavailableError(
+                    f"Vryndara agent {target_agent_id} did not respond before the {request_timeout:g}s deadline"
+                ) from exc
+            if response.type != "TASK_RESULT" or not response.payload.strip():
+                raise VryndaraRequestError("Vryndara returned an invalid task result")
+            try:
                 result = json.loads(response.payload)
-                logger.info(f"📥 Received response: {list(result.keys())}")
-                return result
-            except:
-                logger.warning(f"⏱️ Request timeout after {timeout}s")
-                return fallback_data or {}
+            except json.JSONDecodeError:
+                result = {"content": response.payload}
+            if not isinstance(result, dict):
+                result = {"content": response.payload}
+            if (
+                not response.id
+                or response.source_agent_id != target_agent_id
+                or response.target_agent_id != self.app_id
+                or response.correlation_id != request_id
+                or response.tenant_id != (tenant_id or 0)
+                or response.trace_id != request_id
+            ):
+                raise VryndaraRequestError("Vryndara response identity or correlation did not match")
+            return self._normalize_response(result)
+        except grpc.RpcError as exc:
+            if exc.code() == grpc.StatusCode.UNAVAILABLE:
+                self.is_connected = False
+            raise VryndaraUnavailableError(f"Vryndara gRPC request failed: {exc.code().name}") from exc
         finally:
-            # Clean up queue
-            if request_id in self.response_queues:
-                del self.response_queues[request_id]
+            with self._response_lock:
+                self.response_queues.pop(request_id, None)
+
+    @staticmethod
+    def _normalize_response(result: Dict[str, Any]) -> Dict[str, Any]:
+        if result:
+            return result
+        raise VryndaraRequestError("Vryndara returned an empty response object")
     
     # ─────────────────────────────────────────────────────────────
     # RESEARCH OPERATIONS
@@ -237,7 +318,9 @@ class VryndaraConnector:
                                      standard: str, 
                                      project_id: str,
                                      include_controls: bool = True,
-                                     timeout: int = 30) -> Optional[Dict[str, Any]]:
+                                     timeout: int = 30,
+                                     tenant_id: Optional[int] = None,
+                                     query: Optional[str] = None) -> Dict[str, Any]:
         """
         Research a compliance framework using Vryndara Researcher agent.
         
@@ -259,7 +342,7 @@ class VryndaraConnector:
         """
         
         payload = {
-            "query": f"Provide detailed {standard} compliance framework with all controls and requirements",
+            "query": query or f"Provide detailed {standard} compliance framework with all controls and requirements",
             "context": {
                 "source_app": "aegis",
                 "project_id": project_id,
@@ -270,29 +353,18 @@ class VryndaraConnector:
         }
         
         return self._send_request_and_wait(
-            agent_id="researcher-agent",
+            agent_id="researcher-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={
-                "framework": standard,
-                "description": f"Framework research for {standard} (Fallback)",
-                "status": "fallback_mode",
-                "controls": []
-            }
+            tenant_id=tenant_id,
         )
-    
-    def disconnect(self):
-        """Disconnect from Vryndara kernel."""
-        if self.channel:
-            self.channel.close()
-        self.is_connected = False
-        logger.info("🔌 Disconnected from Vryndara kernel")
     
     def research_specific_requirement(self,
                                      standard: str,
                                      requirement_id: str,
                                      project_id: str,
-                                     timeout: int = 20) -> Optional[Dict[str, Any]]:
+                                     timeout: int = 20,
+                                     tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Research a specific control or requirement within a framework.
         
@@ -322,7 +394,7 @@ class VryndaraConnector:
             agent_id="researcher-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={"requirement": requirement_id, "status": "fallback"}
+            tenant_id=tenant_id,
         )
     
     # ─────────────────────────────────────────────────────────────
@@ -333,7 +405,8 @@ class VryndaraConnector:
                              framework: str,
                              check_type: str,
                              zone_id: Optional[str] = None,
-                             timeout: int = 30) -> Optional[Dict[str, Any]]:
+                             timeout: int = 30,
+                             tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Generate Python audit validation script using Vryndara Coder agent.
         
@@ -380,16 +453,14 @@ class VryndaraConnector:
             agent_id="coder-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={
-                "code": f"# Audit check for {framework}\nprint('Check complete')",
-                "status": "fallback"
-            }
+            tenant_id=tenant_id,
         )
     
     def generate_remediation_code(self,
                                  issue: str,
                                  framework: str,
-                                 timeout: int = 30) -> Optional[Dict[str, Any]]:
+                                 timeout: int = 30,
+                                 tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Generate remediation/fix code for a compliance issue.
         
@@ -417,7 +488,29 @@ class VryndaraConnector:
             agent_id="coder-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={"code": "# Remediation code", "status": "fallback"}
+            tenant_id=tenant_id,
+        )
+
+    def generate_screenplay(self,
+                            context: str,
+                            timeout: int = 60,
+                            tenant_id: Optional[int] = None) -> Dict[str, Any]:
+        """Generate a screenplay through Vryndara without attempting video rendering."""
+        if not isinstance(context, str) or not context.strip():
+            raise ValueError("Screenplay context must be a non-empty string")
+
+        payload = {
+            "query": context.strip(),
+            "context": {
+                "source_app": "aegis",
+                "task_type": "screenplay_generation",
+            },
+        }
+        return self._send_request_and_wait(
+            agent_id="media-director",
+            payload=payload,
+            timeout=timeout,
+            tenant_id=tenant_id,
         )
 
     def send_robotic_command(self,
@@ -425,7 +518,8 @@ class VryndaraConnector:
                              action: str,
                              parameters: Dict[str, str],
                              security_token: Optional[str] = None,
-                             timeout: int = 30) -> Optional[Dict[str, Any]]:
+                             timeout: int = 30,
+                             tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Dispatch a robotic command through the Vryndara orchestration layer.
 
@@ -439,33 +533,8 @@ class VryndaraConnector:
         Returns:
             Command execution acknowledgement and metadata.
         """
-        payload = {
-            "task": "Dispatch robotic command",
-            "command": {
-                "robot_type": robot_type,
-                "action": action,
-                "parameters": parameters,
-                "security_token": security_token,
-            },
-            "context": {
-                "source_app": "aegis",
-                "task_type": "robotic_command",
-                "robot_type": robot_type,
-                "action": action
-            },
-            "timestamp": datetime.utcnow().isoformat()
-        }
-
-        return self._send_request_and_wait(
-            agent_id="engineer-1",
-            payload=payload,
-            timeout=timeout,
-            fallback_data={
-                "status": "fallback",
-                "robot_type": robot_type,
-                "action": action,
-                "message": "Robotic command queued in fallback mode"
-            }
+        raise VryndaraRequestError(
+            "Vryndara AI cannot actuate robots; use the authorized robotics adapter"
         )
     
     # ─────────────────────────────────────────────────────────────
@@ -476,7 +545,8 @@ class VryndaraConnector:
                           logs: List[Dict[str, Any]],
                           zone_id: str,
                           project_id: str,
-                          timeout: int = 30) -> Optional[Dict[str, Any]]:
+                          timeout: int = 30,
+                          tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Analyze audit logs using Vryndara Brain agent.
         
@@ -511,14 +581,15 @@ class VryndaraConnector:
             agent_id="brain-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={"anomalies": [], "patterns": [], "status": "fallback"}
+            tenant_id=tenant_id,
         )
     
     def assess_compliance_gap(self,
                              standard: str,
                              current_controls: Dict[str, bool],
                              zone_id: str,
-                             timeout: int = 30) -> Optional[Dict[str, Any]]:
+                             timeout: int = 30,
+                             tenant_id: Optional[int] = None) -> Dict[str, Any]:
         """
         Assess compliance gaps using Vryndara Brain agent.
         
@@ -553,7 +624,7 @@ class VryndaraConnector:
             agent_id="brain-1",
             payload=payload,
             timeout=timeout,
-            fallback_data={"gaps": [], "status": "fallback"}
+            tenant_id=tenant_id,
         )
     
     # ─────────────────────────────────────────────────────────────
@@ -561,22 +632,47 @@ class VryndaraConnector:
     # ─────────────────────────────────────────────────────────────
     
     def health_check(self) -> bool:
-        """Check if Vryndara kernel is accessible and healthy."""
-        if not self.is_connected:
-            logger.warning("⚠️ Vryndara kernel health check failed: no connection")
+        """Check the channel and verify connectivity using the contract's Register RPC."""
+        if self.channel is None or self.stub is None:
             return False
         try:
-            if VRYNDARA_AVAILABLE and hasattr(self.stub, "HealthCheck"):
-                request = vryndara_pb2.HealthCheckRequest(agent_id=self.app_id)
-                response = self.stub.HealthCheck(request, timeout=self.timeout)
-                healthy = getattr(response, "healthy", True)
-                logger.info(f"✅ Vryndara kernel health: {healthy}")
-                return healthy
-            logger.info("✅ Vryndara kernel is healthy (connected)")
-            return True
-        except Exception as e:
-            logger.error(f"❌ Vryndara health check failed: {e}")
+            grpc.channel_ready_future(self.channel).result(timeout=self.timeout)
+            registered = self._register_agent()
+            healthy = registered and self._subscription_ready.wait(timeout=self.timeout)
+            self.is_connected = healthy
+            return healthy
+        except (grpc.FutureTimeoutError, grpc.RpcError, VryndaraUnavailableError) as e:
+            self.is_connected = False
+            logger.warning("Vryndara health check failed: %s", e)
             return False
+
+    def close(self) -> None:
+        """Stop the listener and close the gRPC channel during application shutdown."""
+        closed = getattr(self, "_closed", None)
+        if closed is not None:
+            closed.set()
+        self.is_connected = False
+        subscription = getattr(self, "_subscription_call", None)
+        if subscription is not None:
+            subscription.cancel()
+        self._subscription_call = None
+        channel = self.channel
+        self.channel = None
+        self.stub = None
+        listener = self._listener_thread
+        try:
+            if channel is not None:
+                channel.close()
+        finally:
+            if listener is not None and listener is not threading.current_thread():
+                listener.join(timeout=min(max(self.timeout, 0.1), 2.0))
+            self._listener_thread = None
+            with self._response_lock:
+                self.response_queues.clear()
+
+    def disconnect(self) -> None:
+        """Disconnect from the Vryndara kernel."""
+        self.close()
     
     def get_registered_agents(self) -> List[str]:
         """List all Vryndara agents available to Aegis."""

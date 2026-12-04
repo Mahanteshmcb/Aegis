@@ -18,6 +18,7 @@ class HVACSchedule(Base):
     scheduled_at = Column(DateTime, nullable=False)  # next run
     recurring = Column(Boolean, default=False)
     interval_days = Column(Integer, nullable=True)  # simple recurrence support
+    operator_confirmed = Column(Boolean, nullable=False, default=False)
     enabled = Column(Boolean, default=True)
     cron = Column(String(200), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)

@@ -70,7 +70,7 @@ async def _run_playback(
                 wait = max(0.0, delta / max(0.0001, playback_speed))
                 await asyncio.sleep(wait)
             payload = _make_payload(r)
-            await realtime.sio.emit("sensor:reading", payload)
+            await realtime.emit_tenant_event("sensor:reading", payload, tenant_id)
             prev_ts = r.timestamp
             state["next_index"] = row_index + 1
 

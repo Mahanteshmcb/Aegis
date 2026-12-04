@@ -1,5 +1,5 @@
 """Deterministic, database-backed simulation primitives for virtual devices."""
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -7,7 +7,22 @@ import random
 from uuid import uuid4
 
 from backend.models.digital_twin import DigitalTwinDevice
+from backend.models.safety import SafetyEvent, SafetyRule
 from backend.models_db import AuditLog, DigitalTwinTelemetry
+from backend.services.automation_scheduler import check_safety_for_tenant
+from backend.services.device_safety import (
+    DEVICE_CONTROL_COMMANDS,
+    command_audit_details,
+    command_block_reason,
+    command_requires_confirmation,
+    reserve_command_slot,
+)
+from backend.services.safety_rules import (
+    DEFAULT_MAX_SAMPLE_AGE_SECONDS,
+    simulate_safety_rule,
+)
+
+from sqlalchemy.exc import IntegrityError
 
 
 DEVICE_KINDS = {"sensor", "robot", "actuator"}
@@ -21,6 +36,7 @@ def _stage_system_audit(
     entity_type: str,
     entity_id: str,
     details: dict,
+    outcome: str = "success",
 ) -> None:
     metadata = {
         **details,
@@ -29,7 +45,7 @@ def _stage_system_audit(
         "actor_email": "system@aegis.local",
         "entity_type": entity_type,
         "entity_id": entity_id,
-        "outcome": "success",
+        "outcome": outcome,
     }
     serialized = json.dumps(metadata, sort_keys=True, default=str)
     db.add(AuditLog(
@@ -40,9 +56,17 @@ def _stage_system_audit(
         action=event_type,
         entity_type=entity_type,
         entity_id=entity_id,
-        outcome="success",
+        outcome=outcome,
         details=metadata,
     ))
+
+
+def _device_source_metadata(snapshot: dict) -> dict:
+    return {
+        "adapter_type": snapshot["adapter_type"],
+        "simulation_enabled": bool(snapshot["simulation_enabled"]),
+        "commissioned": bool(snapshot["commissioned"]),
+    }
 
 
 def _stage_alert_transition_audit(db, snapshot: dict, previous_alert: dict | None) -> None:
@@ -55,6 +79,7 @@ def _stage_alert_transition_audit(db, snapshot: dict, previous_alert: dict | Non
             "message": alert.get("message"),
             "event_id": alert.get("event_id"),
             "device_id": snapshot["device_id"],
+            **_device_source_metadata(snapshot),
         }
     elif alert and previous_alert and alert.get("severity") != previous_alert.get("severity"):
         event_type = "digital_twin.alert_escalated"
@@ -64,6 +89,7 @@ def _stage_alert_transition_audit(db, snapshot: dict, previous_alert: dict | Non
             "message": alert.get("message"),
             "event_id": alert.get("event_id"),
             "device_id": snapshot["device_id"],
+            **_device_source_metadata(snapshot),
         }
     elif cleared:
         event_type = "digital_twin.alert_recovered"
@@ -72,6 +98,7 @@ def _stage_alert_transition_audit(db, snapshot: dict, previous_alert: dict | Non
             "message": cleared.get("message"),
             "event_id": cleared.get("event_id"),
             "device_id": snapshot["device_id"],
+            **_device_source_metadata(snapshot),
         }
     else:
         return
@@ -92,36 +119,287 @@ def _stage_automation_transition_audit(
     previous_state: dict | None,
 ) -> None:
     state = snapshot["state"]
-    if (
-        snapshot["kind"] != "actuator"
-        or snapshot["control_mode"] != "automation"
-        or previous_state is None
-        or (
-            state.get("command") == previous_state.get("command")
-            and state.get("output") == previous_state.get("output")
-        )
-    ):
+    if snapshot["kind"] != "actuator" or snapshot["control_mode"] != "automation":
         return
     automation = state.get("automation") or {}
+    previous_automation = (previous_state or {}).get("automation") or {}
+    if previous_state is not None and all(
+        automation.get(key) == previous_automation.get(key)
+        for key in (
+            "decision",
+            "block_category",
+            "block_reason",
+            "requested_command",
+            "command_id",
+        )
+    ) and (
+        state.get("command") == previous_state.get("command")
+        and state.get("output") == previous_state.get("output")
+    ):
+        return
+    blocked = automation.get("decision") == "blocked"
+    command = automation.get("requested_command") or state.get("command")
+    details = command_audit_details(
+        db,
+        snapshot["tenant_id"],
+        command_id=automation.get("command_id") or str(uuid4()),
+        command=str(command or ""),
+        parameters=automation.get("parameters") or {},
+        decision="blocked" if blocked else "simulated",
+        category=automation.get("block_category"),
+        reason=automation.get("block_reason"),
+        confirmation_required=bool(automation.get("confirmation_required")),
+        operator_confirmed=bool(automation.get("operator_confirmed")),
+        acknowledgment=automation.get("acknowledgment"),
+        rule_id=automation.get("rule_id"),
+    )
+    details.update({
+        "device_id": snapshot["device_id"],
+        **_device_source_metadata(snapshot),
+        "source_device_id": automation.get("source_device_id"),
+        "source_value": automation.get("source_value"),
+        "direction": automation.get("direction"),
+        "threshold": automation.get("threshold"),
+        "matched": automation.get("matched"),
+        "previous_command": (previous_state or {}).get("command"),
+        "command": command,
+        "output": state.get("output"),
+    })
     _stage_system_audit(
         db,
         snapshot["tenant_id"],
-        "digital_twin.automation_actuated",
+        "digital_twin.automation_command_blocked" if blocked else "digital_twin.automation_actuated",
         "digital_twin_device",
         str(snapshot["id"]),
+        details,
+        outcome="blocked" if blocked else "simulation",
+    )
+
+
+def _sample_reference(
+    device: DigitalTwinDevice,
+    value: float,
+    unit: str,
+    sampled_at: datetime,
+) -> str:
+    identity = f"{device.tenant_id}|{device.id}|{sampled_at.isoformat()}|{value!r}|{unit}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+def _record_safety_rule_transition(
+    db,
+    rule: SafetyRule,
+    device: DigitalTwinDevice,
+    sample_reference: str,
+    decision: str,
+    evaluation: dict,
+    rule_version: int | None = None,
+) -> None:
+    event_rule_version = rule.version if rule_version is None else rule_version
+    identity = (
+        f"{rule.id}|{event_rule_version}|{device.id}|{sample_reference}|{decision}"
+    )
+    idempotency_key = hashlib.sha256(identity.encode()).hexdigest()
+    if db.query(SafetyEvent.id).filter(
+        SafetyEvent.idempotency_key == idempotency_key
+    ).first():
+        return
+
+    action = "triggered" if decision == "trigger" else "cleared"
+    message = (
+        f"Safety rule '{rule.name}' {action} for device {device.device_id}: "
+        f"observed {evaluation.get('observed_value')} "
+        f"{evaluation.get('operator')} {evaluation.get('threshold')}"
+    )
+    event = SafetyEvent(
+        tenant_id=rule.tenant_id,
+        rule_id=rule.id,
+        rule_version=event_rule_version,
+        input_reference=sample_reference,
+        decision=decision,
+        idempotency_key=idempotency_key,
+        message=message,
+        severity=rule.severity,
+    )
+    try:
+        with db.begin_nested():
+            db.add(event)
+            db.flush()
+    except IntegrityError:
+        if not db.query(SafetyEvent.id).filter(
+            SafetyEvent.idempotency_key == idempotency_key
+        ).first():
+            raise
+        return
+
+    _stage_system_audit(
+        db,
+        rule.tenant_id,
+        f"digital_twin.safety_rule_{action}",
+        "safety_rule",
+        str(rule.id),
         {
-            "device_id": snapshot["device_id"],
-            "previous_command": previous_state.get("command"),
-            "command": state.get("command"),
-            "previous_output": previous_state.get("output"),
-            "output": state.get("output"),
-            "source_device_id": automation.get("source_device_id"),
-            "source_value": automation.get("source_value"),
-            "direction": automation.get("direction"),
-            "threshold": automation.get("threshold"),
-            "matched": automation.get("matched"),
+            "rule_id": rule.id,
+            "rule_version": event_rule_version,
+            "device_id": device.device_id,
+            "input_reference": sample_reference,
+            "input_references": evaluation.get("input_references") or [sample_reference],
+            "decision": decision,
+            "observed_value": evaluation.get("observed_value"),
+            "threshold": evaluation.get("threshold", rule.threshold),
+            "operator": evaluation.get("operator", rule.operator),
+            "proposed_action": rule.action_type,
         },
     )
+
+
+def _evaluate_sensor_safety_rules(
+    db,
+    device: DigitalTwinDevice,
+    value: float,
+    unit: str,
+    sampled_at: datetime,
+) -> None:
+    rules = (
+        db.query(SafetyRule)
+        .filter(SafetyRule.tenant_id == device.tenant_id)
+        .order_by(SafetyRule.id)
+        .all()
+    )
+    state = dict(device.state or {})
+    existing_states = state.get("safety_rule_state")
+    active_states = dict(existing_states) if isinstance(existing_states, dict) else {}
+    device_type = str(device.device_type or "").casefold()
+    now = datetime.now(timezone.utc)
+    sample_reference = _sample_reference(device, value, unit, sampled_at)
+
+    for rule in rules:
+        rule_id = str(rule.id)
+        prior = active_states.get(rule_id)
+        metric_type = str(rule.metric or "").split(".", 1)[0].casefold()
+        applies = (
+            rule.source == "sensor"
+            and str(rule.sensor_type or "").casefold() == device_type
+            and (str(rule.metric or "").casefold() == "value" or metric_type == device_type)
+        )
+        if not applies:
+            if prior:
+                _record_safety_rule_transition(
+                    db,
+                    rule,
+                    device,
+                    sample_reference,
+                    "clear",
+                    {"observed_value": value, "input_references": [sample_reference]},
+                    rule_version=prior.get("version"),
+                )
+                active_states.pop(rule_id, None)
+            continue
+
+        previous_version_active = bool(
+            prior and prior.get("version") == rule.version and prior.get("active")
+        )
+        if prior and prior.get("active") and not previous_version_active:
+            _record_safety_rule_transition(
+                db,
+                rule,
+                device,
+                sample_reference,
+                "clear",
+                {"observed_value": value, "input_references": [sample_reference]},
+                rule_version=prior.get("version"),
+            )
+            active_states.pop(rule_id, None)
+
+        window_seconds = rule.window_seconds or DEFAULT_MAX_SAMPLE_AGE_SECONDS
+        lower_bound = now - timedelta(seconds=window_seconds)
+        history = (
+            db.query(DigitalTwinTelemetry)
+            .filter(
+                DigitalTwinTelemetry.tenant_id == device.tenant_id,
+                DigitalTwinTelemetry.device_id == device.id,
+                DigitalTwinTelemetry.recorded_at >= lower_bound,
+                DigitalTwinTelemetry.recorded_at <= now,
+            )
+            .order_by(DigitalTwinTelemetry.recorded_at.desc())
+            .limit(1000)
+            .all()
+        )
+        samples = []
+        for item in history:
+            historical = item.snapshot or {}
+            if not isinstance(historical, dict):
+                continue
+            historical_state = historical.get("state") or {}
+            if not isinstance(historical_state, dict):
+                continue
+            historical_value = historical_state.get("value")
+            historical_time = historical_state.get("sampled_at") or item.recorded_at
+            if isinstance(historical_time, str):
+                try:
+                    historical_time = datetime.fromisoformat(
+                        historical_time.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    historical_time = item.recorded_at
+            samples.append({
+                "metric": rule.metric,
+                "value": historical_value,
+                "sampled_at": historical_time,
+                "sensor_type": historical.get("device_type") or device.device_type,
+                "input_reference": _sample_reference(
+                    device,
+                    historical_value,
+                    str(historical_state.get("unit") or ""),
+                    historical_time,
+                ) if isinstance(historical_value, (int, float)) else None,
+            })
+        samples.append({
+            "metric": rule.metric,
+            "value": value,
+            "sampled_at": sampled_at,
+            "sensor_type": device.device_type,
+            "input_reference": sample_reference,
+        })
+        evaluation = simulate_safety_rule(
+            rule,
+            samples,
+            now=now,
+            previously_active=previous_version_active,
+        )
+        if not evaluation["eligible"]:
+            if previous_version_active:
+                _record_safety_rule_transition(
+                    db, rule, device, sample_reference, "clear", evaluation
+                )
+                active_states.pop(rule_id, None)
+            continue
+        if evaluation["decision"] == "insufficient_data":
+            continue
+
+        if evaluation["matched"]:
+            if not previous_version_active:
+                _record_safety_rule_transition(
+                    db, rule, device, sample_reference, "trigger", evaluation
+                )
+            active_states[rule_id] = {
+                "version": rule.version,
+                "active": True,
+                "sampled_at": sampled_at.isoformat(),
+                "input_reference": sample_reference,
+                "observed_value": evaluation["observed_value"],
+            }
+        elif previous_version_active:
+            _record_safety_rule_transition(
+                db, rule, device, sample_reference, "clear", evaluation
+            )
+            active_states.pop(rule_id, None)
+
+    if active_states:
+        state["safety_rule_state"] = active_states
+    else:
+        state.pop("safety_rule_state", None)
+    device.state = state
 
 
 def build_predictive_recommendations(devices: list[DigitalTwinDevice]) -> list[dict]:
@@ -137,6 +415,7 @@ def build_predictive_recommendations(devices: list[DigitalTwinDevice]) -> list[d
         if status in {"warning", "critical"}:
             focus = str(device.device_type or "sensor")
             recommendations.append({
+                "_source_device_id": device.id,
                 "type": "maintenance",
                 "focus": focus,
                 "severity": status,
@@ -151,6 +430,7 @@ def build_predictive_recommendations(devices: list[DigitalTwinDevice]) -> list[d
         output = state.get("output")
         if output == "active":
             recommendations.append({
+                "_source_device_id": device.id,
                 "type": "maintenance",
                 "focus": device.device_type or "actuator",
                 "severity": "monitor",
@@ -165,13 +445,20 @@ def build_predictive_recommendations(devices: list[DigitalTwinDevice]) -> list[d
             "type": "maintenance",
             "focus": "system",
             "severity": "normal",
-            "message": "System health remains within expected operating range; routine monitoring continues.",
+            "message": "No maintenance heuristic was triggered by available device status; missing or stale data may limit this assessment.",
             "days_until_action": 14,
             "confidence": 88,
             "value": None,
         })
 
-    return sorted(recommendations, key=lambda item: ({"critical": 0, "warning": 1, "monitor": 2, "normal": 3}.get(item["severity"], 99), item["days_until_action"]))
+    ordered = sorted(
+        recommendations,
+        key=lambda item: (
+            {"critical": 0, "warning": 1, "monitor": 2, "normal": 3}.get(item["severity"], 99),
+            item["days_until_action"],
+        ),
+    )
+    return _annotate_recommendations(ordered, devices)
 
 
 def build_optimization_recommendations(devices: list[DigitalTwinDevice]) -> list[dict]:
@@ -194,13 +481,13 @@ def build_optimization_recommendations(devices: list[DigitalTwinDevice]) -> list
         value = state.get("value")
         if status in {"warning", "critical"}:
             severity = "high" if status == "critical" else "medium"
-            action_text = "Reduce irrigation volatility and rebalance nutrient delivery" if (device.device_type or "").lower() == "soil_moisture" else "Shift climate and irrigation timing to stabilize crop conditions"
             optimizations.append({
+                "_source_device_id": device.id,
                 "domain": "soil",
                 "type": "optimization",
                 "focus": str(device.device_type or "soil"),
                 "severity": severity,
-                "message": f"{device.name} indicates a crop-zone imbalance; {action_text} for the next maintenance window.",
+                "message": f"{device.name} indicates a crop-zone imbalance. Review climate and irrigation timing for the next maintenance window.",
                 "confidence": 89 if status == "critical" else 81,
                 "value": value,
             })
@@ -211,6 +498,7 @@ def build_optimization_recommendations(devices: list[DigitalTwinDevice]) -> list
         value = state.get("value")
         if status in {"warning", "critical"} or (isinstance(value, (int, float)) and value >= 80):
             optimizations.append({
+                "_source_device_id": device.id,
                 "domain": "energy",
                 "type": "optimization",
                 "focus": str(device.device_type or "power"),
@@ -226,12 +514,20 @@ def build_optimization_recommendations(devices: list[DigitalTwinDevice]) -> list
             "type": "optimization",
             "focus": "estate",
             "severity": "low",
-            "message": "Current soil and energy conditions are within target bands; continue with standard scheduling and routine monitoring.",
+            "message": "No soil or energy optimization heuristic was triggered; missing or stale data may limit this assessment.",
             "confidence": 90,
             "value": None,
         })
 
-    return sorted(optimizations, key=lambda item: ({"high": 0, "medium": 1, "low": 2}.get(item["severity"], 99), item["confidence"]), reverse=True)
+    ordered = sorted(
+        optimizations,
+        key=lambda item: (
+            {"high": 0, "medium": 1, "low": 2}.get(item["severity"], 99),
+            item["confidence"],
+        ),
+        reverse=True,
+    )
+    return _annotate_recommendations(ordered, devices)
 
 
 def build_adaptation_recommendations(devices: list[DigitalTwinDevice]) -> list[dict]:
@@ -254,6 +550,7 @@ def build_adaptation_recommendations(devices: list[DigitalTwinDevice]) -> list[d
         value = state.get("value")
         if status in {"warning", "critical"} or (isinstance(value, (int, float)) and value <= 10):
             adaptations.append({
+                "_source_device_id": device.id,
                 "domain": "weather",
                 "type": "adaptation",
                 "focus": str(device.device_type or "weather"),
@@ -269,6 +566,7 @@ def build_adaptation_recommendations(devices: list[DigitalTwinDevice]) -> list[d
         value = state.get("value")
         if status in {"warning", "critical"} or (isinstance(value, (int, float)) and value >= 80):
             adaptations.append({
+                "_source_device_id": device.id,
                 "domain": "resource",
                 "type": "adaptation",
                 "focus": str(device.device_type or "resource"),
@@ -284,12 +582,156 @@ def build_adaptation_recommendations(devices: list[DigitalTwinDevice]) -> list[d
             "type": "adaptation",
             "focus": "estate",
             "severity": "low",
-            "message": "Environmental and resource conditions remain stable; continue with standard operating rhythms and routine adaptation monitoring.",
+            "message": "No weather or resource adaptation heuristic was triggered; missing or stale data may limit this assessment.",
             "confidence": 90,
             "value": None,
         })
 
-    return sorted(adaptations, key=lambda item: ({"high": 0, "medium": 1, "low": 2}.get(item["severity"], 99), item["confidence"]), reverse=True)
+    ordered = sorted(
+        adaptations,
+        key=lambda item: (
+            {"high": 0, "medium": 1, "low": 2}.get(item["severity"], 99),
+            item["confidence"],
+        ),
+        reverse=True,
+    )
+    return _annotate_recommendations(ordered, devices)
+
+
+def _annotate_recommendations(
+    recommendations: list[dict],
+    devices: list[DigitalTwinDevice],
+) -> list[dict]:
+    """Attach reproducible current-state evidence and disclose heuristic limits."""
+    devices_by_id = {device.id: device for device in devices}
+    generated_at = datetime.now(timezone.utc)
+    annotated = []
+    for recommendation in recommendations:
+        item = dict(recommendation)
+        device_id = item.pop("_source_device_id", None)
+        device = devices_by_id.get(device_id)
+        item["generated_at"] = generated_at.isoformat()
+        item["engine"] = {
+            "name": "aegis_digital_twin_state_heuristics",
+            "version": "1",
+            "kind": "deterministic_heuristic",
+        }
+        item["confidence"] = None
+        item["confidence_status"] = "not_calibrated"
+        item["limitations"] = [
+            "This is a deterministic heuristic, not a trained or validated predictive model.",
+            "The recommendation uses the current device state and does not analyze a historical trend.",
+            "It is advisory only and does not dispatch device commands.",
+        ]
+        item["expected_effect"] = item.get("expected_effect") or item.get("message")
+        if device is None:
+            item["evidence"] = []
+            item["data_window"] = {
+                "kind": "current_state_snapshot",
+                "sample_count": 0,
+                "start": None,
+                "end": None,
+            }
+            item["warnings"] = ["No device sample supports this system-level recommendation."]
+            item["recommendation_id"] = _recommendation_reference(item)
+            annotated.append(item)
+            continue
+
+        state = device.state if isinstance(device.state, dict) else {}
+        soil_advisory = item.get("domain") == "soil" and item.get("focus", "").lower() == "soil_moisture"
+        sampled_at = state.get("sampled_at")
+        if not soil_advisory and not isinstance(sampled_at, str) and device.last_updated is not None:
+            sampled_at = device.last_updated.isoformat()
+        parsed_at = None
+        if isinstance(sampled_at, str):
+            try:
+                parsed_at = datetime.fromisoformat(sampled_at.replace("Z", "+00:00"))
+                if parsed_at.tzinfo is None:
+                    parsed_at = parsed_at.replace(tzinfo=timezone.utc)
+                else:
+                    parsed_at = parsed_at.astimezone(timezone.utc)
+            except ValueError:
+                parsed_at = None
+
+        value = state.get("value", state.get("output"))
+        unit = state.get("unit")
+        warnings = []
+        if parsed_at is None:
+            warnings.append("The source sample has no valid timestamp.")
+        else:
+            age_seconds = (generated_at - parsed_at).total_seconds()
+            if age_seconds < 0:
+                warnings.append("The source sample is future-dated.")
+            elif age_seconds > DEFAULT_MAX_SAMPLE_AGE_SECONDS:
+                warnings.append("The source sample is stale.")
+        if value is None:
+            warnings.append("The source sample has no value.")
+
+        if soil_advisory:
+            if device.status != "online":
+                warnings.append("The soil-moisture sensor is unavailable.")
+            if unit != "%" or type(value) not in (int, float) or not 0 <= value <= 100:
+                warnings.append("Soil-moisture advice requires a valid percentage reading.")
+            low, high = _sensor_profile("soil_moisture")["warning"]
+            if warnings:
+                action = "Verify the probe and obtain a fresh soil-moisture reading before changing irrigation."
+            elif value < low:
+                action = "Moisture is below the demo range. Review recent irrigation and check water delivery before approving a change."
+            elif value > high:
+                action = "Moisture is above the demo range. Check drainage and review the next scheduled irrigation before approving a change."
+            else:
+                action = "The reading is within the demo range. Verify the reported alert before changing irrigation."
+            item["message"] = item["expected_effect"] = f"{device.name}: {action}"
+            item["engine"]["version"] = "2"
+
+        sampled_text = parsed_at.isoformat() if parsed_at else None
+        reference_source = (
+            f"{device.tenant_id}|{device.id}|{sampled_text}|{value!r}|{unit or ''}"
+        )
+        input_reference = hashlib.sha256(reference_source.encode()).hexdigest()
+        item["source_device_id"] = device.device_id
+        item["evidence"] = [{
+            "source": "digital_twin_device_state",
+            "input_reference": input_reference,
+            "device_id": device.device_id,
+            "device_name": device.name,
+            "device_type": device.device_type,
+            "adapter_type": device.adapter_type,
+            "simulation_enabled": bool(device.simulation_enabled),
+            "commissioned": bool(device.commissioned),
+            "metric": "value" if "value" in state else "output",
+            "value": value,
+            "unit": unit,
+            "reading_status": state.get("reading_status"),
+            "sampled_at": sampled_text,
+        }]
+        item["data_window"] = {
+            "kind": "current_state_snapshot",
+            "sample_count": 1 if value is not None and parsed_at is not None else 0,
+            "start": sampled_text,
+            "end": sampled_text,
+        }
+        item["warnings"] = warnings
+        item["recommendation_id"] = _recommendation_reference(item)
+        annotated.append(item)
+    return annotated
+
+
+def _recommendation_reference(item: dict) -> str:
+    identity = {
+        "engine": item["engine"],
+        "type": item.get("type"),
+        "domain": item.get("domain"),
+        "focus": item.get("focus"),
+        "source_device_id": item.get("source_device_id"),
+        "evidence": [
+            evidence.get("input_reference")
+            for evidence in item.get("evidence", [])
+        ],
+    }
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def build_recommendation_summary(*recommendation_sets: list[dict]) -> dict:
@@ -342,13 +784,18 @@ def build_alert_summary(devices: list[DigitalTwinDevice]) -> dict:
         by_severity[status] = by_severity.get(status, 0) + 1
         alerts.append({
             "device": device.name,
+            "device_id": device.device_id,
             "type": str(device.device_type or "sensor"),
             "severity": status,
             "message": f"{device.name} is reporting a {status} reading.",
+            "adapter_type": device.adapter_type,
+            "simulation_enabled": bool(device.simulation_enabled),
+            "commissioned": bool(device.commissioned),
         })
 
     return {
         "total": len(alerts),
+        "alerts": alerts,
         "by_severity": by_severity,
         "highest_severity": "critical" if by_severity["critical"] else "warning" if by_severity["warning"] else "normal",
         "top_alerts": [alert["message"] for alert in alerts[:5]],
@@ -836,6 +1283,10 @@ def _robot_step(
         model = {}
     if not isinstance(model, dict):
         raise ValueError(f"Invalid robot simulation model for {device.device_id}")
+    if model.get("kind") == "vehicle_demo" and device.device_type == "field_vehicle":
+        # The covered utility car is a parked visual asset in the demo estate.
+        state["activity"] = "parked"
+        return dict(position), state
     if model.get("kind") not in {None, "robot_kinematics"}:
         raise ValueError(f"Unsupported robot simulation model for {device.device_id}")
 
@@ -942,7 +1393,12 @@ def _condition_matches(value: float, policy: dict) -> bool:
     return value < threshold
 
 
-def _apply_automation(devices: list[DigitalTwinDevice], snapshots: list[dict]) -> None:
+def _apply_automation(
+    db,
+    devices: list[DigitalTwinDevice],
+    snapshots: list[dict],
+    safety_results: dict[int, tuple[bool, str, int | None]] | None = None,
+) -> None:
     """Apply source-sensor policies to automation-mode actuators."""
     by_device_id = {
         (device.tenant_id, device.device_id): (device, snapshot)
@@ -954,30 +1410,210 @@ def _apply_automation(devices: list[DigitalTwinDevice], snapshots: list[dict]) -
             device.kind != "actuator"
             or device.control_mode != "automation"
             or not policy
+            or device.adapter_type != "simulation"
             or device.status.lower() != "online"
         ):
+            continue
+
+        tenant_safety = (
+            (safety_results or {}).get(device.tenant_id)
+            or check_safety_for_tenant(db, device.tenant_id)
+        )
+        state = snapshot["state"]
+        previous_state = device.state or {}
+        previous_automation = previous_state.get("automation") or {}
+
+        def block_automation(
+            category: str,
+            reason: str,
+            requested_command: str = "stop",
+            source_device_id: str | None = None,
+            source_value: object = None,
+            matched: bool = False,
+            confirmation_required: bool = False,
+        ) -> None:
+            same_decision = (
+                previous_automation.get("decision") == "blocked"
+                and previous_automation.get("block_category") == category
+                and previous_automation.get("block_reason") == reason
+                and previous_automation.get("requested_command") == requested_command
+            )
+            command_id = (
+                previous_automation.get("command_id")
+                if same_decision
+                else str(uuid4())
+            )
+            state["command"] = "stop"
+            state["output"] = "idle"
+            state["command_blocked_reason"] = reason
+            state.pop("automation_parameters", None)
+            state["automation"] = {
+                "matched": matched,
+                "source_device_id": source_device_id,
+                "source_value": source_value,
+                "requested_command": requested_command,
+                "command": "stop",
+                "decision": "blocked",
+                "command_id": command_id,
+                "block_category": category,
+                "block_reason": reason,
+                "blocked_reason": reason,
+                "confirmation_required": confirmation_required,
+                "operator_confirmed": False,
+                "rule_id": tenant_safety[2] if category == "safety" else None,
+                "parameters": policy.get("parameters") or {},
+                "acknowledgment": {"status": "not_dispatched"},
+            }
+
+        block = command_block_reason(
+            db,
+            device,
+            device.tenant_id,
+            allowed_control_modes={"automation"},
+            safety_result=tenant_safety,
+            parameters=policy.get("parameters") or {},
+        )
+        if block:
+            block_automation(block[0], block[1])
             continue
 
         source_id = policy.get("source_device_id") or policy.get("source_device")
         source = by_device_id.get((device.tenant_id, str(source_id))) if source_id is not None else None
         if source is None:
+            block_automation(
+                "input",
+                "source_device_unavailable",
+                source_device_id=str(source_id) if source_id is not None else None,
+            )
             continue
         source_device, source_snapshot = source
         if source_device.status.lower() != "online":
-            snapshot["state"]["automation"] = {
-                "matched": False,
-                "source_device_id": source_device.device_id,
-                "blocked_reason": "source_device_unavailable",
-                "command": snapshot["state"].get("command"),
-            }
+            block_automation(
+                "input",
+                "source_device_unavailable",
+                source_device_id=source_device.device_id,
+            )
+            continue
+        source_sampled_at = source_snapshot["state"].get("sampled_at")
+        try:
+            if not isinstance(source_sampled_at, str):
+                raise ValueError("sample timestamp is missing")
+            source_sampled_at = datetime.fromisoformat(
+                source_sampled_at.replace("Z", "+00:00")
+            )
+        except ValueError:
+            source_sampled_at = None
+        if source_sampled_at is not None:
+            source_sampled_at = (
+                source_sampled_at.replace(tzinfo=timezone.utc)
+                if source_sampled_at.tzinfo is None
+                else source_sampled_at.astimezone(timezone.utc)
+            )
+        max_source_age = policy.get("max_source_age_seconds", 300)
+        source_age = (
+            (datetime.now(timezone.utc) - source_sampled_at).total_seconds()
+            if source_sampled_at is not None
+            else None
+        )
+        if (
+            isinstance(max_source_age, bool)
+            or not isinstance(max_source_age, (int, float))
+            or not math.isfinite(max_source_age)
+            or max_source_age <= 0
+            or max_source_age > 86400
+            or source_age is None
+            or source_age < 0
+            or source_age > max_source_age
+        ):
+            reason = "source_telemetry_stale_or_invalid"
+            block_automation(
+                "freshness",
+                reason,
+                source_device_id=source_device.device_id,
+            )
             continue
         value = source_snapshot["state"].get("value")
-        if value is None:
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            block_automation(
+                "input",
+                "Automation source value is missing or invalid",
+                source_device_id=source_device.device_id,
+            )
             continue
 
         matched = _condition_matches(float(value), policy)
         command = policy.get("on_command", policy.get("command", "on")) if matched else policy.get("off_command", "off")
-        state = snapshot["state"]
+        if not isinstance(command, str) or command.strip().lower() not in DEVICE_CONTROL_COMMANDS:
+            block_automation(
+                "command",
+                "unsupported_automation_command",
+                source_device_id=source_device.device_id,
+                source_value=value,
+                matched=False,
+            )
+            continue
+        command = command.strip().lower()
+        parameters = policy.get("parameters")
+        command_block = command_block_reason(
+            db,
+            device,
+            device.tenant_id,
+            allowed_control_modes={"automation"},
+            safety_result=tenant_safety,
+            command=command,
+            parameters=parameters if isinstance(parameters, dict) else {},
+        )
+        if command_block:
+            block_automation(
+                command_block[0],
+                command_block[1],
+                requested_command=command,
+                source_device_id=source_device.device_id,
+                source_value=value,
+                matched=matched,
+            )
+            continue
+        confirmation_required = command_requires_confirmation(device, command)
+        if confirmation_required:
+            block_automation(
+                "confirmation",
+                "Operator confirmation or device commissioning is required for automated commands",
+                requested_command=command,
+                source_device_id=source_device.device_id,
+                source_value=value,
+                matched=matched,
+                confirmation_required=True,
+            )
+            continue
+        current_command = str((device.state or {}).get("command") or "").lower()
+        if command != current_command:
+            rate_block = reserve_command_slot(
+                db,
+                device,
+                device.tenant_id,
+                command,
+            )
+            if rate_block:
+                block_automation(
+                    rate_block[0],
+                    rate_block[1],
+                    requested_command=command,
+                    source_device_id=source_device.device_id,
+                    source_value=value,
+                    matched=matched,
+                )
+                continue
+        same_decision = (
+            previous_automation.get("decision") == "simulated"
+            and previous_automation.get("requested_command") == command
+            and previous_automation.get("source_device_id") == source_device.device_id
+        )
+        command_id = (
+            previous_automation.get("command_id")
+            if same_decision
+            else str(uuid4())
+        )
+        state.pop("command_blocked_reason", None)
         state["command"] = command
         state["output"] = "active" if str(command).lower() in {"on", "start", "open", "enable"} else "idle"
         state["control_source"] = "automation"
@@ -988,8 +1624,17 @@ def _apply_automation(devices: list[DigitalTwinDevice], snapshots: list[dict]) -
             "direction": policy.get("direction", policy.get("operator", "below")),
             "threshold": policy.get("threshold"),
             "command": command,
+            "requested_command": command,
+            "decision": "simulated",
+            "command_id": command_id,
+            "parameters": parameters if isinstance(parameters, dict) else {},
+            "confirmation_required": False,
+            "operator_confirmed": False,
+            "acknowledgment": {
+                "status": "simulation_only",
+                "physical_acknowledgment": "unavailable",
+            },
         }
-        parameters = policy.get("parameters")
         if isinstance(parameters, dict):
             state["automation_parameters"] = parameters
 
@@ -1046,6 +1691,8 @@ def ingest_sensor_sample(
     value: float,
     unit: str,
     sampled_at: datetime,
+    simulation_enabled: bool = False,
+    data_source: str | None = None,
 ) -> list[dict]:
     """Persist a physical sensor sample through the canonical twin and telemetry model."""
     if device.kind != "sensor":
@@ -1063,9 +1710,15 @@ def ingest_sensor_sample(
             "critical": {"min": profile["critical"][0], "max": profile["critical"][1]},
         },
     })
+    if data_source is None:
+        state.pop("source", None)
+    else:
+        state["source"] = data_source
     device.state = state
+    _evaluate_sensor_safety_rules(db, device, float(value), unit, sampled_at)
+    state = device.state if isinstance(device.state, dict) else {}
     device.status = "online"
-    device.simulation_enabled = False
+    device.simulation_enabled = simulation_enabled
     device.last_updated = sampled_at
     snapshot = {
         "id": device.id,
@@ -1075,7 +1728,10 @@ def ingest_sensor_sample(
         "name": device.name,
         "kind": device.kind,
         "device_type": device.device_type,
+        "scene_model": device.scene_model or "procedural",
         "adapter_type": device.adapter_type,
+        "simulation_enabled": device.simulation_enabled,
+        "commissioned": device.commissioned,
         "status": device.status,
         "control_mode": device.control_mode,
         "automation_policy": device.automation_policy or {},
@@ -1106,7 +1762,10 @@ def ingest_sensor_sample(
             "name": twin_device.name,
             "kind": twin_device.kind,
             "device_type": twin_device.device_type,
+            "scene_model": twin_device.scene_model or "procedural",
             "adapter_type": twin_device.adapter_type,
+            "simulation_enabled": twin_device.simulation_enabled,
+            "commissioned": twin_device.commissioned,
             "status": twin_device.status,
             "control_mode": twin_device.control_mode,
             "automation_policy": twin_device.automation_policy or {},
@@ -1114,7 +1773,7 @@ def ingest_sensor_sample(
             "state": twin_state,
             "last_updated": twin_device.last_updated.isoformat() if twin_device.last_updated else sampled_at.isoformat(),
         })
-    _apply_automation(devices, snapshots)
+    _apply_automation(db, devices, snapshots)
     for actuator_snapshot in snapshots:
         _stage_automation_transition_audit(
             db,
@@ -1169,6 +1828,10 @@ def tick_once(
 
     now = datetime.utcnow()
     devices = query.order_by(DigitalTwinDevice.id).all()
+    safety_results = {
+        current_tenant_id: check_safety_for_tenant(db, current_tenant_id)
+        for current_tenant_id in {device.tenant_id for device in devices}
+    }
     snapshots = []
     previous_alerts = {
         device.id: dict((device.state or {}).get("alert") or {})
@@ -1218,25 +1881,64 @@ def tick_once(
             state["sampled_at"] = now.isoformat()
         elif available and device.kind == "robot":
             command = str(state.get("command", "")).lower()
+            block = command_block_reason(
+                None,
+                device,
+                device.tenant_id,
+                now=now,
+                safety_result=safety_results.get(device.tenant_id, (False, "", None)),
+                parameters=state.get("automation_parameters")
+                or state.get("last_command_parameters")
+                or {},
+            )
             if command in {"stop", "off"}:
                 state["activity"] = "stopped"
                 state["command"] = "stop"
+                state.pop("command_blocked_reason", None)
                 state.pop("active_task_id", None)
-            elif device.control_mode == "manual":
-                state["activity"] = state.get("activity", "stationary")
-            elif state.get("active_task_id"):
-                state["activity"] = state.get("activity", "working")
+            elif block:
+                state["activity"] = "stopped"
+                state["command_blocked_reason"] = block[1]
+                state.pop("active_task_id", None)
             else:
-                state["activity"] = "patrolling" if command in {"start", "on", "reset"} else "stationary"
-            position, state = _robot_step(device, devices, position, state, step_seconds)
+                state.pop("command_blocked_reason", None)
+                if device.control_mode == "manual":
+                    state["activity"] = state.get("activity", "stationary")
+                elif state.get("active_task_id"):
+                    state["activity"] = state.get("activity", "working")
+                else:
+                    state["activity"] = "patrolling" if command in {"start", "on", "reset"} else "stationary"
+                previous_position = dict(position)
+                position, state = _robot_step(device, devices, position, state, step_seconds)
+                if position != previous_position:
+                    if not device.position_configured and device.adapter_type == "simulation":
+                        state.setdefault("simulation_origin_position", previous_position)
+                    else:
+                        device.position_configured = True
         elif available and device.kind == "actuator":
             command = str(state.get("command", "")).lower()
-            if command in {"on", "open", "start", "enable"}:
-                state["output"] = "active"
-            elif command in {"off", "close", "stop", "disable"}:
+            block = command_block_reason(
+                None,
+                device,
+                device.tenant_id,
+                now=now,
+                safety_result=safety_results.get(device.tenant_id, (False, "", None)),
+                parameters=state.get("automation_parameters")
+                or state.get("last_command_parameters")
+                or {},
+            )
+            if block:
                 state["output"] = "idle"
+                state["command"] = "stop"
+                state["command_blocked_reason"] = block[1]
             else:
-                state["output"] = state.get("output", "idle")
+                state.pop("command_blocked_reason", None)
+                if command in {"on", "open", "start", "enable"}:
+                    state["output"] = "active"
+                elif command in {"off", "close", "stop", "disable"}:
+                    state["output"] = "idle"
+                else:
+                    state["output"] = state.get("output", "idle")
         device.state = state
         device.position = position
         device.last_updated = now
@@ -1244,12 +1946,16 @@ def tick_once(
             "id": device.id, "device_id": device.device_id, "tenant_id": device.tenant_id,
             "zone_id": device.zone_id, "name": device.name, "kind": device.kind,
             "device_type": device.device_type, "status": device.status,
+            "scene_model": device.scene_model or "procedural",
             "adapter_type": device.adapter_type,
+            "simulation_enabled": device.simulation_enabled,
+            "commissioned": device.commissioned,
             "control_mode": device.control_mode,
             "automation_policy": device.automation_policy or {},
-            "position": position, "state": state, "last_updated": now.isoformat(),
+            "position": position, "position_configured": bool(device.position_configured),
+            "state": state, "last_updated": now.isoformat(),
         })
-    _apply_automation(devices, snapshots)
+    _apply_automation(db, devices, snapshots, safety_results)
     for snapshot in snapshots:
         previous_alert = previous_alerts.get(snapshot["id"]) or None
         _apply_alert_transition(snapshot, previous_alert)

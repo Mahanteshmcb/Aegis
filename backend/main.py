@@ -38,7 +38,13 @@ from fastapi.security import OAuth2PasswordBearer
 from backend.config import settings
 from backend.database import init_db
 from backend.exceptions import AegisException
-from backend.middleware import setup_cors_middleware, setup_custom_middleware, setup_production_security_middleware
+from backend.middleware import (
+    log_http_event,
+    setup_cors_middleware,
+    setup_custom_middleware,
+    setup_production_security_middleware,
+)
+from backend.grpc_security import GrpcServiceUnavailableError
 
 # Import routers
 from backend.routers import auth, zones, sensors, research, health, audit, tenants, robotics, spatial, orchestration, iot_sensors
@@ -90,9 +96,17 @@ async def vryndara_guard_loop():
 
 
 def _configure_arduino_gateway() -> None:
+    if not settings.arduino_gateway_enabled:
+        return
+    if not settings.physical_control_enabled:
+        raise RuntimeError(
+            "AEGIS_PHYSICAL_CONTROL_ENABLED must be true before configuring the Arduino gateway."
+        )
     token = settings.arduino_gateway_token
     if token is None:
-        return
+        raise RuntimeError(
+            "AEGIS_ARDUINO_GATEWAY_TOKEN is required when the Arduino gateway is enabled."
+        )
     from backend.device_adapters import ArduinoGatewayAdapter, adapter_registry
 
     adapter_registry.register(ArduinoGatewayAdapter(
@@ -264,6 +278,29 @@ async def lifespan(app: FastAPI):
         robotics_server.stop(grace=2)
         logger.info("Robotics gRPC demo service stopped")
 
+    for connector in (
+        robotics._robotics_connector,
+        research._vryndara_connector,
+        orchestration._robotics_connector,
+        orchestration._vryndara_connector,
+    ):
+        if connector is None:
+            continue
+        try:
+            close = getattr(connector, "close", None) or getattr(connector, "disconnect", None)
+            if close:
+                close()
+        except Exception:
+            logger.exception("Failed to close a gRPC client connector")
+
+    try:
+        from ai import sensor_connector as sensor_connector_module
+
+        if sensor_connector_module.sensor_connector is not None:
+            await sensor_connector_module.sensor_connector.disconnect()
+    except Exception:
+        logger.exception("Failed to close the sensor gRPC connector")
+
 # Security Scheme for Swagger UI
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/login")
 
@@ -282,7 +319,7 @@ app = FastAPI(
 setup_cors_middleware(app)
 setup_custom_middleware(app)
 
-if not settings.debug:
+if settings.environment == "prod":
     setup_production_security_middleware(app)
 
 # --- Exception Handlers ---
@@ -290,7 +327,13 @@ if not settings.debug:
 @app.exception_handler(AegisException)
 async def aegis_exception_handler(request: Request, exc: AegisException):
     request_id = getattr(request.state, "request_id", "unknown")
-    logger.error(f"[{request_id}] {exc.message}")
+    log_http_event(
+        request,
+        event="api_exception",
+        status_code=exc.status_code,
+        exception_type=type(exc).__name__,
+        level=logging.ERROR,
+    )
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": exc.message, "request_id": request_id}
@@ -308,10 +351,22 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         }
     )
 
+
+@app.exception_handler(GrpcServiceUnavailableError)
+async def grpc_unavailable_handler(request: Request, exc: GrpcServiceUnavailableError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
 @app.exception_handler(Exception)
 async def general_exception_handler(request: Request, exc: Exception):
     request_id = getattr(request.state, "request_id", "unknown")
-    logger.error(f"[{request_id}] Unexpected error: {exc}", exc_info=True)
+    log_http_event(
+        request,
+        event="api_exception",
+        status_code=500,
+        exception_type=type(exc).__name__,
+        level=logging.ERROR,
+    )
     return JSONResponse(
         status_code=500,
         content={

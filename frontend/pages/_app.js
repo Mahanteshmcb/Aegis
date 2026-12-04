@@ -1,4 +1,5 @@
 import '../styles/globals.css'
+import 'maplibre-gl/dist/maplibre-gl.css'
 import { useRouter } from 'next/router';
 import Header from '../components/Header';
 import Sidebar from '../components/Sidebar';
@@ -16,6 +17,24 @@ function MyApp({ Component, pageProps }) {
   const isPublicRoute = publicPaths.includes(router.pathname);
 
   useEffect(() => {
+    if (typeof window !== 'undefined' && window.__aegisFetchWrapped !== true) {
+      const nativeFetch = window.fetch.bind(window);
+      window.fetch = (input, init = {}) => {
+        const nextInit = { ...init, credentials: 'include' };
+        if (['POST', 'PUT', 'PATCH', 'DELETE'].includes((nextInit.method || 'GET').toUpperCase())) {
+          const match = document.cookie
+            .split('; ')
+            .find((entry) => entry.startsWith('aegis_csrf='));
+          if (match) {
+            const headers = new Headers(nextInit.headers || {});
+            headers.set('X-CSRF-Token', decodeURIComponent(match.split('=')[1]));
+            nextInit.headers = headers;
+          }
+        }
+        return nativeFetch(input, nextInit);
+      };
+      window.__aegisFetchWrapped = true;
+    }
     const handler = (e) => {
       // When backend signals unauthorized, clear token and redirect to login once
       clearAuthToken();

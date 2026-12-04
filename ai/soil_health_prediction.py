@@ -10,6 +10,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from ai.resource_admission import resource_lease
 
 try:
     import torch
@@ -201,6 +202,38 @@ class SoilHealthPredictionEngine:
         root_colonization: float,
         decomposition_rate: float
     ) -> Dict[str, Any]:
+        gpu_required = bool(
+            self.trained
+            and getattr(self.device, "type", None) == "cuda"
+        )
+        with resource_lease(
+            workload_type="soil_model_inference",
+            estimated_ram_mb=128,
+            estimated_gpu_memory_mb=128 if gpu_required else 0,
+            requires_gpu=gpu_required,
+        ):
+            return self._predict_from_mycelial_data(
+                biomass,
+                nutrient_transport,
+                water_content,
+                ph_level,
+                electrical_activity,
+                spore_concentration,
+                root_colonization,
+                decomposition_rate,
+            )
+
+    def _predict_from_mycelial_data(
+        self,
+        biomass: float,
+        nutrient_transport: float,
+        water_content: float,
+        ph_level: float,
+        electrical_activity: float,
+        spore_concentration: float,
+        root_colonization: float,
+        decomposition_rate: float
+    ) -> Dict[str, Any]:
         """
         Predict N-P-K levels from mycelial sensor data.
 
@@ -349,7 +382,11 @@ class SoilHealthPredictionEngine:
             "application_rate": float(dosage / 100.0)  # Normalized 0-1
         }
 
-    def generate_synthetic_dataset(self, samples_per_condition: int = 100) -> Tuple[np.ndarray, np.ndarray]:
+    def generate_synthetic_dataset(
+        self,
+        samples_per_condition: int = 100,
+        seed: int | None = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Generate synthetic mycelial sensor data with corresponding N-P-K labels.
 
@@ -360,6 +397,7 @@ class SoilHealthPredictionEngine:
         if samples_per_condition <= 0:
             raise ValueError("samples_per_condition must be positive")
 
+        rng = np.random.default_rng(seed)
         features_list: List[np.ndarray] = []
         labels_list: List[np.ndarray] = []
 
@@ -380,15 +418,15 @@ class SoilHealthPredictionEngine:
                 p_target = target_npk["p"]
                 k_target = target_npk["k"]
 
-                biomass = np.clip(n_target + np.random.normal(0, 0.15), 0, 1)
-                nut_transport = np.clip((n_target + p_target) / 2 * 100 + np.random.normal(0, 15), 0, 100)
-                water_content = np.clip(k_target + np.random.normal(0, 0.2), 0, 1)
-                ph_level = 6.5 + np.random.normal(0, 0.5)
-                elec_activity = (p_target + k_target) / 2 * 5 + np.random.normal(0, 0.5)
+                biomass = np.clip(n_target + rng.normal(0, 0.15), 0, 1)
+                nut_transport = np.clip((n_target + p_target) / 2 * 100 + rng.normal(0, 15), 0, 100)
+                water_content = np.clip(k_target + rng.normal(0, 0.2), 0, 1)
+                ph_level = 6.5 + rng.normal(0, 0.5)
+                elec_activity = (p_target + k_target) / 2 * 5 + rng.normal(0, 0.5)
                 elec_activity = np.clip(elec_activity, 0, 10)
-                spores = int(np.clip(500 + n_target * 500 + np.random.normal(0, 100), 0, 2000))
-                root_col = np.clip((n_target + p_target) / 2 + np.random.normal(0, 0.2), 0, 1)
-                decomp = np.clip(n_target * 0.1 + np.random.normal(0, 0.02), 0, 0.5)
+                spores = int(np.clip(500 + n_target * 500 + rng.normal(0, 100), 0, 2000))
+                root_col = np.clip((n_target + p_target) / 2 + rng.normal(0, 0.2), 0, 1)
+                decomp = np.clip(n_target * 0.1 + rng.normal(0, 0.02), 0, 0.5)
 
                 features = np.array([
                     biomass, nut_transport, water_content, ph_level,

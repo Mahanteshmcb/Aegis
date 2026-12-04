@@ -3,12 +3,19 @@ import Link from 'next/link';
 import { Plus, Search, Trash2, Edit2 } from 'lucide-react';
 import useCurrentUser from '../hooks/useCurrentUser';
 import useEstateState from '../hooks/useEstateState';
-import RobotForm from '../components/forms/RobotForm';
+import DigitalTwinDeviceForm from '../components/forms/DigitalTwinDeviceForm';
+import DeviceConnectionNotice from '../components/DeviceConnectionNotice';
 import Layout3D from '../components/Layout3D';
 import Button3D from '../components/Button3D';
 import Card3D from '../components/Card3D';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
+const NEW_ROBOT_DEFAULTS = {
+  device_type: 'field_rover',
+  status: 'online',
+  control_mode: 'automation',
+  state: { activity: 'stationary' },
+};
 
 export default function RobotsManagement() {
   const { user, loading, token } = useCurrentUser();
@@ -21,15 +28,10 @@ export default function RobotsManagement() {
   const [commandingId, setCommandingId] = useState(null);
   const [integrationStatus, setIntegrationStatus] = useState(null);
   const canOperate = ['admin', 'superadmin', 'manager', 'operator'].includes(String(user?.role || '').toLowerCase());
+  const canManageDevices = user?.permissions?.includes('devices.manage')
+    || ['admin', 'superadmin', 'operator'].includes(String(user?.role || '').toLowerCase());
   const [showForm, setShowForm] = useState(false);
   const [editingId, setEditingId] = useState(null);
-  const [formData, setFormData] = useState({
-    name: '',
-    type: 'field_rover',
-    zone_id: '',
-    status: 'stationary',
-    battery: '',
-  });
   const [search, setSearch] = useState('');
 
   const fetchRobots = useCallback(async () => {
@@ -90,20 +92,14 @@ export default function RobotsManagement() {
     }
   }, [user, loading, fetchRobots, fetchIntegrationStatus]);
 
-  const handleSubmit = async (e) => {
-    e.preventDefault();
+  const handleSubmit = async (payload) => {
     try {
       if (!token) throw new Error('Session expired. Please sign in again.');
       const method = editingId ? 'PUT' : 'POST';
       const endpoint = editingId ? `/api/v1/digital-twin/devices/${editingId}` : '/api/v1/digital-twin/devices';
-      const selectedRobot = estateState.robots.find((robot) => String(robot.id) === String(editingId));
-      const state = { ...(selectedRobot?.state || {}) };
-      if (formData.battery !== '') state.battery = Number(formData.battery);
-      state.activity = formData.status;
-      const payload = editingId
-        ? { name: formData.name.trim(), device_type: formData.type, zone_id: formData.zone_id === '' ? null : Number(formData.zone_id), state }
-        : { device_id: `robot-${Date.now()}`, name: formData.name.trim(), kind: 'robot', device_type: formData.type || 'field_rover', zone_id: formData.zone_id === '' ? null : Number(formData.zone_id), position: { x: 0, y: 1, z: 0 }, status: 'online', state, control_mode: 'automation', automation_policy: {} };
-
+      const currentRobot = editingId
+        ? estateState.robots.find((robot) => String(robot.id) === String(editingId))
+        : null;
       setSubmitting(true);
       setError('');
       const res = await fetch(`${API_URL}${endpoint}`, {
@@ -112,13 +108,15 @@ export default function RobotsManagement() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          ...(currentRobot?.last_updated ? { expected_last_updated: currentRobot.last_updated } : {}),
+        }),
       });
 
       const result = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(result.detail || 'Unable to save robot.');
       setSuccess(editingId ? 'Robot updated.' : 'Robot registered.');
-      setFormData({ name: '', type: 'field_rover', zone_id: '', status: 'stationary', battery: '' });
       setEditingId(null);
       setShowForm(false);
       await fetchRobots();
@@ -205,13 +203,6 @@ export default function RobotsManagement() {
   };
 
   const handleEdit = (robot) => {
-    setFormData({
-      name: robot.name || '',
-      type: robot.type || 'wheeled',
-      zone_id: robot.zone_id ?? '',
-      status: robot.activity || 'stationary',
-      battery: robot.battery ?? '',
-    });
     setEditingId(robot.id);
     setShowForm(true);
   };
@@ -257,6 +248,7 @@ export default function RobotsManagement() {
       <div className="space-y-8">
         {error && <div role="alert" className="rounded border border-red-700 bg-red-900/20 p-3 text-sm text-red-200">{error}</div>}
         {success && <div role="status" className="rounded border border-emerald-700 bg-emerald-900/20 p-3 text-sm text-emerald-200">{success}</div>}
+        <DeviceConnectionNotice token={token} />
         <section className="rounded-lg border border-slate-700 bg-slate-900/70 p-4" aria-label="Robotics integrations">
           <h2 className="text-lg font-semibold text-white">Robotics integrations</h2>
           {!integrationStatus ? <p className="mt-2 text-sm text-slate-400">Checking configured transports...</p> : integrationStatus.error ? (
@@ -264,7 +256,7 @@ export default function RobotsManagement() {
           ) : (
             <div className="mt-3 grid gap-3 text-sm md:grid-cols-3">
               <div><p className="text-slate-400">Aegis fleet gRPC</p><p className="text-white">{integrationStatus.fleet_grpc?.connected ? 'Connected · software simulator' : 'Offline'}</p><p className="text-xs text-slate-500">{integrationStatus.fleet_grpc?.address}</p></div>
-              <div><p className="text-slate-400">Vryndara gRPC</p><p className="text-white">{integrationStatus.vryndara_grpc?.connected ? 'Connected' : 'Offline · configure/start kernel'}</p><p className="text-xs text-slate-500">{integrationStatus.vryndara_grpc?.address}</p></div>
+              <div><p className="text-slate-400">Vryndara gRPC</p><p className="text-white">{integrationStatus.vryndara_grpc?.connected ? 'Transport reachable · operation unverified' : 'Offline · configure/start kernel'}</p><p className="text-xs text-slate-500">{integrationStatus.vryndara_grpc?.address} · transport health does not verify a tenant-scoped round trip</p></div>
               <div><p className="text-slate-400">ROS 2 hardware</p><p className="text-white">{integrationStatus.ros2?.hardware_control_enabled ? 'Enabled' : 'Disabled · hardware profile pending'}</p><p className="text-xs text-slate-500">{integrationStatus.ros2?.runtime_available ? 'ROS 2 runtime detected' : 'ROS 2 runtime not installed in this backend environment'}</p></div>
             </div>
           )}
@@ -286,10 +278,10 @@ export default function RobotsManagement() {
             variant="primary"
             size="md"
             icon={showForm ? undefined : Plus}
+            disabled={!canManageDevices}
             onClick={() => {
               setShowForm(!showForm);
               setEditingId(null);
-              setFormData({ name: '', type: 'field_rover', zone_id: '', status: 'stationary', battery: '' });
             }}
           >
             {showForm ? '✕ CANCEL' : '+ ADD ROBOT'}
@@ -299,17 +291,19 @@ export default function RobotsManagement() {
         {/* Add/Edit Form */}
         {showForm && (
           <Card3D variant="primary" glowing glowColor="#00f2ff">
-            <RobotForm
-              formData={formData}
-              setFormData={setFormData}
+            <DigitalTwinDeviceForm
+              key={editingId || 'new-robot'}
+              device={estateState.robots.find((robot) => String(robot.id) === String(editingId)) || null}
+              defaultKind="robot"
+              defaults={NEW_ROBOT_DEFAULTS}
               zones={zones}
+              token={token}
               submitting={submitting}
-              editingId={editingId}
+              lockKind
               onSubmit={handleSubmit}
               onCancel={() => {
                 setShowForm(false);
                 setEditingId(null);
-                setFormData({ name: '', type: 'field_rover', zone_id: '', status: 'stationary', battery: '' });
               }}
             />
           </Card3D>
@@ -452,7 +446,7 @@ export default function RobotsManagement() {
                         variant="secondary"
                         size="sm"
                         icon={Edit2}
-                        disabled={submitting}
+                        disabled={submitting || !canManageDevices}
                         onClick={() => handleEdit(robot)}
                       >
                         EDIT

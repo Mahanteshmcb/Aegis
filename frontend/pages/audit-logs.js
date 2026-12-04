@@ -61,6 +61,12 @@ export default function AuditLogsPage() {
   const [updatedAt, setUpdatedAt] = useState(null);
 
   const nextOffsetRef = useRef(0);
+  useEffect(() => {
+    if (!router.isReady) return;
+    const search = router.query.search;
+    setSearchQuery(typeof search === 'string' ? search : '');
+  }, [router.isReady, router.query.search]);
+
   const fetchLogs = useCallback(async (reset = true) => {
     if (!token) {
       router.push('/login');

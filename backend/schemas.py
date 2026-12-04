@@ -96,6 +96,7 @@ class ScheduledTaskBase(BaseModel):
     metadata: Optional[Dict[str, Any]] = {}
     timeout_seconds: int = 60
     status: str = "pending"
+    operator_confirmed: bool = False
     conflict_reason: Optional[str] = None
     enqueue_time: Optional[datetime] = None
     assigned_time: Optional[datetime] = None

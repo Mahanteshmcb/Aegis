@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import HTTPException
@@ -28,7 +29,9 @@ def test_day85_operator_workflow_is_tenant_scoped(db, monkeypatch):
             name="Day 85 irrigation pump",
             kind="actuator",
             device_type="pump",
+            control_mode="manual",
             state={"output": "idle"},
+            automation_policy={"operating_bounds": {"flow": {"min": 0, "max": 100}}},
         ),
         operator,
     )
@@ -46,7 +49,11 @@ def test_day85_operator_workflow_is_tenant_scoped(db, monkeypatch):
 
     controlled = digital_twin.control_device(
         created["id"],
-        digital_twin.DeviceControl(command="start", parameters={"flow": 18}),
+        digital_twin.DeviceControl(
+            command="start",
+            parameters={"flow": 18},
+            confirmed=True,
+        ),
         operator,
     )
     assert controlled["state"]["output"] == "idle"
@@ -153,6 +160,44 @@ def test_day87_optimization_recommendations(db, monkeypatch):
     assert health["optimization"]
     assert any(item["domain"] == "soil" for item in health["optimization"])
     assert any(item["domain"] == "energy" for item in health["optimization"])
+
+
+@pytest.mark.parametrize(
+    ("value", "sample_age", "unit", "expected"),
+    [
+        (18, 2, "%", "below the demo range"),
+        (90, 2, "%", "above the demo range"),
+        (18, 3600, "%", "obtain a fresh"),
+        (18, None, "%", "obtain a fresh"),
+        (18, 2, "unknown", "obtain a fresh"),
+        (False, 2, "%", "obtain a fresh"),
+    ],
+)
+def test_soil_advisory_uses_sample_quality_and_moisture_direction(
+    db, monkeypatch, value, sample_age, unit, expected
+):
+    monkeypatch.setattr(digital_twin, "SessionLocal", lambda: nullcontext(db))
+    operator = User(tenant_id=1, role="operator")
+    state = {"value": value, "reading_status": "warning", "unit": unit}
+    if sample_age is not None:
+        state["sampled_at"] = (datetime.now(timezone.utc) - timedelta(seconds=sample_age)).isoformat()
+    digital_twin.create_device(
+        digital_twin.DeviceCreate(
+            device_id="soil-advisory", name="Soil probe", kind="sensor",
+            device_type="soil_moisture", state=state,
+        ),
+        operator,
+    )
+    advisory = next(
+        item for item in digital_twin.twin_health(operator)["optimization"]
+        if item.get("source_device_id") == "soil-advisory"
+    )
+    assert expected in advisory["message"]
+    assert advisory["confidence"] is None
+    assert advisory["evidence"][0]["value"] == value
+    assert bool(advisory["warnings"]) == (expected == "obtain a fresh")
+    if sample_age is None:
+        assert advisory["data_window"]["sample_count"] == 0
 
 
 def test_day88_weather_resource_adaptation(db, monkeypatch):

@@ -1,4 +1,12 @@
+import { clearAuthToken, getAuthToken, setAuthToken, setRefreshToken } from './auth';
+
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
+
+const csrfHeaders = () => {
+  if (typeof document === 'undefined') return {};
+  const match = document.cookie.split('; ').find((entry) => entry.startsWith('aegis_csrf='));
+  return match ? { 'X-CSRF-Token': decodeURIComponent(match.split('=')[1]) } : {};
+};
 
 const authHeaders = (token) => {
   const headers = { 'Content-Type': 'application/json' };
@@ -8,6 +16,17 @@ const authHeaders = (token) => {
   return headers;
 };
 
+const mutateResource = async (path, token, method, payload, failureMessage) => {
+  const response = await fetch(`${API_URL}${path}`, {
+    method,
+    headers: authHeaders(token),
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.detail || failureMessage);
+  return result;
+};
+
 /**
  * Authenticate an operator and retrieve a JWT session token.
  */
@@ -15,6 +34,7 @@ export const loginAPI = async (email, password) => {
   try {
     const response = await fetch(`${API_URL}/api/v1/auth/login`, {
       method: 'POST',
+      credentials: 'include',
       headers: {
         'Content-Type': 'application/json',
       },
@@ -88,38 +108,99 @@ export const getCurrentUser = async (token) => {
   try {
     const response = await fetch(`${API_URL}/api/v1/auth/me`, {
       method: 'GET',
-      headers: {
-        'Authorization': `Bearer ${token}`,
-        'Content-Type': 'application/json',
-      },
+      credentials: 'include',
+      headers: token
+        ? { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' }
+        : { 'Content-Type': 'application/json' },
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || 'Failed to fetch current user');
+      const errorData = await response.json().catch(() => ({}));
+      const error = new Error(errorData.detail || 'Failed to fetch current user');
+      error.status = response.status;
+      throw error;
     }
 
     return await response.json();
   } catch (error) {
-    console.error('API Error fetching current user:', error);
+    if (error.status !== 401) {
+      console.error('API Error fetching current user:', error);
+    }
     throw error;
   }
 };
 
-export const refreshAuthToken = async (refreshToken) => {
+async function requestTokenRefresh() {
   const response = await fetch(`${API_URL}/api/v1/auth/refresh`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ refresh_token: refreshToken }),
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+    body: JSON.stringify({ refresh_token: null }),
   });
 
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
-    throw new Error(errorData.detail || 'Session refresh failed');
+    const error = new Error(errorData.detail || 'Session refresh failed');
+    error.status = response.status;
+    throw error;
   }
 
   return response.json();
-};
+}
+
+let pendingRefresh;
+
+export function refreshAuthToken() {
+  if (!pendingRefresh) {
+    pendingRefresh = requestTokenRefresh().finally(() => {
+      pendingRefresh = undefined;
+    });
+  }
+  return pendingRefresh;
+}
+
+let pendingBrowserUser;
+
+export function getBrowserUser() {
+  if (!pendingBrowserUser) {
+    pendingBrowserUser = loadBrowserUser().finally(() => {
+      pendingBrowserUser = undefined;
+    });
+  }
+  return pendingBrowserUser;
+}
+
+async function loadBrowserUser() {
+  const token = getAuthToken();
+  const csrfToken = csrfHeaders()['X-CSRF-Token'];
+
+  if (!token && !csrfToken) {
+    clearAuthToken();
+    return { user: null, token: null };
+  }
+
+  if (token || !csrfToken) {
+    try {
+      return { user: await getCurrentUser(token), token };
+    } catch (error) {
+      if (error.status !== 401 || !csrfToken) {
+        if (error.status === 401) clearAuthToken();
+        throw error;
+      }
+    }
+  }
+
+  try {
+    const refreshed = await refreshAuthToken();
+    const user = await getCurrentUser(refreshed.access_token);
+    setAuthToken(refreshed.access_token);
+    setRefreshToken(refreshed.refresh_token);
+    return { user, token: refreshed.access_token };
+  } catch (error) {
+    if (error.status === 401) clearAuthToken();
+    throw error;
+  }
+}
 
 export const getSystemHealthStatus = async (token) => {
   try {
@@ -1151,6 +1232,14 @@ export const createWaterCollectionSystem = async (token, payload) => {
   }
 };
 
+export const updateWaterCollectionSystem = (token, id, payload) => mutateResource(
+  `/api/v1/water/collection/${id}`, token, 'PUT', payload, 'Failed to update water collection system',
+);
+
+export const deleteWaterCollectionSystem = (token, id) => mutateResource(
+  `/api/v1/water/collection/${id}`, token, 'DELETE', null, 'Failed to delete water collection system',
+);
+
 export const getWaterPurificationUnits = async (token) => {
   try {
     const response = await fetch(`${API_URL}/api/v1/water/purification`, {
@@ -1190,6 +1279,14 @@ export const createWaterPurificationUnit = async (token, payload) => {
   }
 };
 
+export const updateWaterPurificationUnit = (token, id, payload) => mutateResource(
+  `/api/v1/water/purification/${id}`, token, 'PUT', payload, 'Failed to update purification unit',
+);
+
+export const deleteWaterPurificationUnit = (token, id) => mutateResource(
+  `/api/v1/water/purification/${id}`, token, 'DELETE', null, 'Failed to delete purification unit',
+);
+
 export const getIrrigationSystems = async (token) => {
   try {
     const response = await fetch(`${API_URL}/api/v1/water/irrigation`, {
@@ -1228,6 +1325,14 @@ export const createIrrigationSystem = async (token, payload) => {
     throw error;
   }
 };
+
+export const updateIrrigationSystem = (token, id, payload) => mutateResource(
+  `/api/v1/water/irrigation/${id}`, token, 'PUT', payload, 'Failed to update irrigation system',
+);
+
+export const deleteIrrigationSystem = (token, id) => mutateResource(
+  `/api/v1/water/irrigation/${id}`, token, 'DELETE', null, 'Failed to delete irrigation system',
+);
 
 export const recordWaterQualityReading = async (token, payload) => {
   try {
@@ -1307,6 +1412,14 @@ export const createWaterRecyclingLoop = async (token, payload) => {
   }
 };
 
+export const updateWaterRecyclingLoop = (token, id, payload) => mutateResource(
+  `/api/v1/water/recycling/${id}`, token, 'PUT', payload, 'Failed to update recycling loop',
+);
+
+export const deleteWaterRecyclingLoop = (token, id) => mutateResource(
+  `/api/v1/water/recycling/${id}`, token, 'DELETE', null, 'Failed to delete recycling loop',
+);
+
 // --- WASTE MANAGEMENT API ---
 
 export const getWasteContainers = async (token) => {
@@ -1347,6 +1460,30 @@ export const createWasteContainer = async (token, payload) => {
     throw error;
   }
 };
+
+export const updateCompostingProcess = (token, id, payload) => mutateResource(
+  `/api/v1/waste/composting/${id}`, token, 'PUT', payload, 'Failed to update composting process',
+);
+
+export const updateRecyclingProcess = (token, id, payload) => mutateResource(
+  `/api/v1/waste/recycling/${id}`, token, 'PUT', payload, 'Failed to update recycling process',
+);
+
+export const updateWasteContainer = (token, id, payload) => mutateResource(
+  `/api/v1/waste/containers/${id}`, token, 'PUT', payload, 'Failed to update waste container',
+);
+
+export const deleteWasteContainer = (token, id) => mutateResource(
+  `/api/v1/waste/containers/${id}`, token, 'DELETE', null, 'Failed to delete waste container',
+);
+
+export const updateHazardousWasteStorage = (token, id, payload) => mutateResource(
+  `/api/v1/waste/hazardous/${id}`, token, 'PUT', payload, 'Failed to update hazardous waste record',
+);
+
+export const deleteHazardousWasteStorage = (token, id) => mutateResource(
+  `/api/v1/waste/hazardous/${id}`, token, 'DELETE', null, 'Failed to delete hazardous waste record',
+);
 
 export const recordWasteSorting = async (token, payload) => {
   try {

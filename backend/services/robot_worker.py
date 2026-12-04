@@ -1,15 +1,82 @@
 import asyncio
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 
 from backend import models_db
 from backend.database import SessionLocal, Zone
 from backend.models.digital_twin import DigitalTwinDevice
+from backend.models.safety import SafetyEvent, SafetyRule
+from backend.services.automation_scheduler import check_safety_for_tenant
+from backend.services.device_safety import (
+    command_block_reason,
+    command_parameters_block_reason,
+    command_requires_confirmation,
+    reserve_command_slot,
+)
+from ai.robotics_connector import OPERATION_TYPE_MAP
 
 logger = logging.getLogger(__name__)
 
 
-def _resolve_robot(db, task) -> DigitalTwinDevice | None:
+def _record_task_audit(db, task, robot, event_type, outcome, decision, block=None):
+    from backend.audit_utils import record_actor_audit_event
+    from backend.blockchain_connector import get_blockchain_connector
+
+    details = {
+        "task_id": task.task_id,
+        "command_id": task.task_id,
+        "operation_type": task.operation_type,
+        "robot_id": robot.device_id if robot else task.requested_robot_id,
+        "decision": decision,
+        "confirmation_required": bool(
+            robot is None
+            or command_requires_confirmation(robot, str(task.operation_type or ""))
+        ),
+        "operator_confirmed": bool(task.operator_confirmed),
+        "input_references": list((task.task_metadata or {}).get("input_references") or []),
+        "acknowledgment": {
+            "status": "not_dispatched" if block else "simulation_only"
+        },
+    }
+    if block:
+        category, reason = block
+        details.update({"block_category": category, "block_reason": reason})
+        if category == "safety":
+            rule_id = check_safety_for_tenant(db, task.tenant_id)[2]
+            if rule_id is not None:
+                rule = db.query(SafetyRule).filter(
+                    SafetyRule.id == rule_id,
+                    SafetyRule.tenant_id == task.tenant_id,
+                ).first()
+                details["rule_id"] = rule_id
+                if rule:
+                    details["rule_version"] = rule.version
+                event = db.query(SafetyEvent).filter(
+                    SafetyEvent.tenant_id == task.tenant_id,
+                    SafetyEvent.rule_id == rule_id,
+                    SafetyEvent.rule_version == rule.version if rule else True,
+                ).order_by(SafetyEvent.created_at.desc()).first()
+                if event and event.input_reference:
+                    details["input_references"].append(event.input_reference)
+
+    record_actor_audit_event(
+        db,
+        task.tenant_id,
+        {"id": None, "email": "robot_task_worker"},
+        event_type,
+        "scheduled_robotic_task",
+        task.task_id,
+        details,
+        blockchain=get_blockchain_connector(),
+        outcome=outcome,
+    )
+
+
+def _resolve_robot(db, task) -> tuple[DigitalTwinDevice | None, str | None]:
+    operation = str(task.operation_type or "").strip().upper()
+    if operation not in OPERATION_TYPE_MAP:
+        return None, f"command: Unsupported robot operation: {operation or '(empty)'}"
+
     robots = (
         db.query(DigitalTwinDevice)
         .filter(
@@ -27,12 +94,67 @@ def _resolve_robot(db, task) -> DigitalTwinDevice | None:
             if robot.device_id == requested_id or str(robot.id) == requested_id
         ]
 
+    blocked_reason = None
     for robot in robots:
         state = robot.state or {}
-        if robot.status.lower() == "offline" or state.get("active_task_id"):
+        if state.get("active_task_id"):
             continue
-        return robot
-    return None
+        block = _robot_task_block_reason(db, robot, task)
+        if block:
+            blocked_reason = f"{block[0]}: {block[1]}"
+            continue
+        if command_requires_confirmation(robot, operation) and not task.operator_confirmed:
+            blocked_reason = (
+                "confirmation: Operator confirmation was not recorded for this robot task"
+            )
+            continue
+        rate_block = reserve_command_slot(
+            db, robot, task.tenant_id, operation
+        )
+        if rate_block:
+            blocked_reason = f"{rate_block[0]}: {rate_block[1]}"
+            continue
+        return robot, None
+    return None, blocked_reason
+
+
+def _robot_task_block_reason(db, robot, task):
+    block = command_block_reason(
+        db,
+        robot,
+        task.tenant_id,
+        allowed_control_modes={"automation"},
+    )
+    if block:
+        return block
+    operation = str(task.operation_type or "").strip().upper()
+    if operation not in OPERATION_TYPE_MAP:
+        return "command", f"Unsupported robot operation: {operation or '(empty)'}"
+    policy = robot.automation_policy if isinstance(robot.automation_policy, dict) else {}
+    allowed_operations = policy.get("allowed_robot_operations")
+    if isinstance(allowed_operations, list) and operation not in {
+        str(item).upper() for item in allowed_operations
+    }:
+        return "configuration", "Robot operation is not enabled by device policy"
+    return command_parameters_block_reason(
+        robot, _numeric_robot_parameters(task.task_detail or {})
+    )
+
+
+def _numeric_robot_parameters(value, prefix: str = "") -> dict[str, int | float]:
+    parameters: dict[str, int | float] = {}
+    if isinstance(value, dict):
+        for key, child in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            parameters.update(_numeric_robot_parameters(child, path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            path = f"{prefix}.{index}" if prefix else str(index)
+            parameters.update(_numeric_robot_parameters(child, path))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if prefix:
+            parameters[prefix] = value
+    return parameters
 
 
 def _task_target_zone(db, task):
@@ -87,12 +209,21 @@ def _transition_task(db, task_id: int, expected_status: str, new_status: str):
 
     robot = None
     if new_status == "assigned":
-        robot = _resolve_robot(db, task)
+        robot, blocked_reason = _resolve_robot(db, task)
         if robot is None:
             task.status = "conflicted"
-            task.conflict_reason = (
-                f"No available tenant-owned simulated robot matches "
-                f"{task.requested_robot_id!r}."
+            task.conflict_reason = blocked_reason or (
+                f"No available tenant-owned simulated robot matches {task.requested_robot_id!r}."
+            )
+            reason_category = task.conflict_reason.partition(":")[0]
+            category = reason_category if reason_category in {
+                "authority", "availability", "command", "configuration",
+                "confirmation", "freshness", "interlock", "rate_limit", "safety",
+                "tenant",
+            } else "availability"
+            _record_task_audit(
+                db, task, None, "robot_task_assignment_blocked", "blocked",
+                "blocked", (category, task.conflict_reason),
             )
             db.commit()
             return task, None
@@ -119,14 +250,98 @@ def _transition_task(db, task_id: int, expected_status: str, new_status: str):
         if robot is None:
             task.status = "conflicted"
             task.conflict_reason = "The assigned simulated robot is no longer available."
+            _record_task_audit(
+                db, task, None, "robot_task_transition_blocked", "blocked",
+                "blocked", ("availability", task.conflict_reason),
+            )
             db.commit()
             return task, None
         robot_state = dict(robot.state or {})
         if new_status in {"in_progress", "completed"} and robot_state.get("active_task_id") != task.task_id:
             task.status = "conflicted"
             task.conflict_reason = "The robot stopped or no longer owns this task."
+            _record_task_audit(
+                db, task, robot, "robot_task_transition_blocked", "blocked",
+                "blocked", ("ownership", task.conflict_reason),
+            )
             db.commit()
             return task, None
+        if new_status in {"in_progress", "completed"}:
+            block = _robot_task_block_reason(db, robot, task)
+            if block:
+                task.status = "conflicted"
+                task.conflict_reason = block[1]
+                robot_state.pop("active_task_id", None)
+                robot_state["activity"] = "stopped"
+                robot_state["command_blocked_reason"] = block[1]
+                robot.state = robot_state
+                task.updated_at = datetime.utcnow()
+                robot.last_updated = datetime.utcnow()
+                _record_task_audit(
+                    db, task, robot, "robot_task_transition_blocked", "blocked",
+                    "blocked", block,
+                )
+                db.commit()
+                db.refresh(robot)
+                db.refresh(task)
+                return task, robot
+            operation = str(task.operation_type or "").strip().upper()
+            if command_requires_confirmation(robot, operation) and not task.operator_confirmed:
+                task.status = "conflicted"
+                task.conflict_reason = "Operator confirmation is no longer valid for this robot task."
+                robot_state.pop("active_task_id", None)
+                robot_state["activity"] = "stopped"
+                robot.state = robot_state
+                task.updated_at = datetime.utcnow()
+                robot.last_updated = datetime.utcnow()
+                _record_task_audit(
+                    db, task, robot, "robot_task_transition_blocked", "blocked",
+                    "blocked", ("confirmation", task.conflict_reason),
+                )
+                db.commit()
+                db.refresh(robot)
+                db.refresh(task)
+                return task, robot
+            timeout_start = task.assigned_time or task.enqueue_time
+            if timeout_start is not None:
+                now = datetime.now(timezone.utc).replace(tzinfo=None)
+                if timeout_start.tzinfo is not None:
+                    timeout_start = timeout_start.astimezone(timezone.utc).replace(
+                        tzinfo=None
+                    )
+                timeout_seconds = max(int(task.timeout_seconds or 60), 1)
+                if (now - timeout_start).total_seconds() >= timeout_seconds:
+                    reason = f"Robot task exceeded its {timeout_seconds}-second timeout."
+                    task.status = "timed_out"
+                    task.conflict_reason = reason
+                    task.updated_at = now
+                    timed_out_task = {
+                        **dict(robot_state.get("task") or {}),
+                        "task_id": task.task_id,
+                        "operation_type": task.operation_type,
+                        "zone_id": task.zone_id,
+                        "status": "timed_out",
+                    }
+                    robot_state.pop("active_task_id", None)
+                    robot_state.pop("task", None)
+                    robot_state["activity"] = "stopped"
+                    robot_state["command_blocked_reason"] = reason
+                    robot_state["last_task"] = timed_out_task
+                    robot.state = robot_state
+                    robot.last_updated = now
+                    _record_task_audit(
+                        db,
+                        task,
+                        robot,
+                        "robot_task_timed_out",
+                        "timeout",
+                        "timed_out",
+                        ("timeout", reason),
+                    )
+                    db.commit()
+                    db.refresh(robot)
+                    db.refresh(task)
+                    return task, robot
         robot_state["task"] = {
             **dict(robot_state.get("task") or {}),
             "task_id": task.task_id,
@@ -152,6 +367,14 @@ def _transition_task(db, task_id: int, expected_status: str, new_status: str):
     task.updated_at = datetime.utcnow()
     if robot:
         robot.last_updated = datetime.utcnow()
+    _record_task_audit(
+        db,
+        task,
+        robot,
+        "robot_task_" + new_status,
+        "simulation",
+        new_status,
+    )
     db.commit()
     if robot:
         db.refresh(robot)

@@ -1,6 +1,25 @@
 from unittest.mock import MagicMock
 
-from backend.blockchain_connector import BlockchainConnector
+from backend.blockchain_connector import (
+    BLOCKCHAIN_RPC_TIMEOUT_SECONDS,
+    BlockchainConnector,
+)
+
+
+def test_connect_uses_bounded_rpc_timeout(monkeypatch):
+    web3 = MagicMock()
+    web3.return_value.is_connected.return_value = True
+    web3.return_value.eth.chain_id = 1
+    monkeypatch.setattr("backend.blockchain_connector.Web3", web3)
+    connector = BlockchainConnector()
+    connector.contract_address = None
+
+    assert connector.connect()
+
+    web3.HTTPProvider.assert_called_once_with(
+        connector.rpc_url,
+        request_kwargs={"timeout": BLOCKCHAIN_RPC_TIMEOUT_SECONDS},
+    )
 
 
 def test_connector_loads_address_from_local_deployment(monkeypatch):

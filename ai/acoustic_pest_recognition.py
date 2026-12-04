@@ -10,6 +10,7 @@ import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from ai.resource_admission import admitted_workload, resource_lease
 
 try:
     import torch
@@ -142,6 +143,34 @@ class AcousticPestRecognitionEngine:
         }
 
     def predict_from_detection_features(
+        self,
+        frequency_hz: float,
+        amplitude: float,
+        background_noise: float,
+        temperature_c: float,
+        humidity_percent: float,
+        wind_speed_ms: float
+    ) -> Dict[str, Any]:
+        gpu_required = bool(
+            self.trained
+            and getattr(self.device, "type", None) == "cuda"
+        )
+        with resource_lease(
+            workload_type="acoustic_feature_inference",
+            estimated_ram_mb=128,
+            estimated_gpu_memory_mb=128 if gpu_required else 0,
+            requires_gpu=gpu_required,
+        ):
+            return self._predict_from_detection_features(
+                frequency_hz,
+                amplitude,
+                background_noise,
+                temperature_c,
+                humidity_percent,
+                wind_speed_ms,
+            )
+
+    def _predict_from_detection_features(
         self,
         frequency_hz: float,
         amplitude: float,
@@ -290,6 +319,10 @@ class AcousticPestRecognitionEngine:
         self.trained = True
         logger.info(f"Loaded acoustic pest recognition model from {path}")
 
+    @admitted_workload(
+        workload_type="acoustic_audio_feature_extraction",
+        estimated_ram_mb=512,
+    )
     def predict_from_audio_file(self, audio_path: str) -> Dict[str, Any]:
         if librosa is None:
             raise RuntimeError("librosa is required for audio prediction")

@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react';
 import { useRouter } from 'next/router';
 import useCurrentUser from '../hooks/useCurrentUser';
 import ConfirmModal from '../components/ConfirmModal';
+import DigitalTwinDeviceForm from '../components/forms/DigitalTwinDeviceForm';
+import DeviceConnectionNotice from '../components/DeviceConnectionNotice';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
 
@@ -16,10 +18,13 @@ export default function SensorsPage() {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState('all');
   const [autoRefresh, setAutoRefresh] = useState(false);
-  const [editingSensorId, setEditingSensorId] = useState(null);
-  const [editSensorData, setEditSensorData] = useState({ name: '', zone_id: '', value: '' });
+  const [editorSensor, setEditorSensor] = useState(null);
+  const [showDeviceEditor, setShowDeviceEditor] = useState(false);
+  const [savingSensor, setSavingSensor] = useState(false);
   const [confirmDeleteSensorId, setConfirmDeleteSensorId] = useState(null);
   const [confirmDeleteSensorName, setConfirmDeleteSensorName] = useState('');
+  const canManageDevices = user?.permissions?.includes('devices.manage')
+    || ['admin', 'superadmin', 'operator'].includes(String(user?.role || '').toLowerCase());
 
   const fetchSensors = useCallback(async () => {
     if (!token) {
@@ -93,45 +98,31 @@ export default function SensorsPage() {
     setConfirmDeleteSensorName('');
   }
 
-  async function handleSaveSensor(sensorId) {
-    if (!sensorId) return;
-    if (!editSensorData.name.trim()) {
-      setError('Sensor name is required.');
-      return;
-    }
-    const selectedSensor = sensors.find((sensor) => String(sensor.id) === String(sensorId));
-    const nextState = { ...(selectedSensor?.state || {}) };
-    if (editSensorData.value !== '') {
-      const reading = Number(editSensorData.value);
-      if (!Number.isFinite(reading)) {
-        setError('Sensor reading must be a valid number.');
-        return;
-      }
-      nextState.value = reading;
-    }
+  async function handleSaveSensor(payload) {
     try {
-      setIsSubmitting(true);
-      const resp = await fetch(`${API_URL}/api/v1/digital-twin/devices/${sensorId}`, {
-        method: 'PUT',
+      if (!token) throw new Error('Your session has expired. Sign in again.');
+      setSavingSensor(true);
+      const currentSensor = editorSensor;
+      const resp = await fetch(`${API_URL}/api/v1/digital-twin/devices${currentSensor ? `/${currentSensor.id}` : ''}`, {
+        method: currentSensor ? 'PUT' : 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: editSensorData.name.trim(),
-          zone_id: editSensorData.zone_id === '' ? null : Number(editSensorData.zone_id),
-          state: nextState,
+          ...payload,
+          ...(currentSensor?.last_updated ? { expected_last_updated: currentSensor.last_updated } : {}),
         }),
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         throw new Error(err.detail || 'Failed to update sensor');
       }
-      setEditingSensorId(null);
+      setEditorSensor(null);
+      setShowDeviceEditor(false);
       setError(null);
       await fetchSensors();
     } catch (err) {
       setError(err.message);
-      console.error('Error updating sensor:', err.message);
     } finally {
-      setIsSubmitting(false);
+      setSavingSensor(false);
     }
   }
 
@@ -177,13 +168,14 @@ export default function SensorsPage() {
       <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
         <div>
           <h1 className="text-4xl font-bold text-aegis-primary tracking-[0.2em] mb-2">Sensor Fleet</h1>
-          <p className="text-aegis-muted">Monitor and manage connected IoT devices.</p>
+          <p className="text-aegis-muted">Monitor and configure registered sensor assets.</p>
         </div>
         <button onClick={fetchSensors} disabled={loadingSensors} className="px-5 py-3 rounded-2xl bg-aegis-primary text-white font-semibold hover:bg-sky-400 transition-all disabled:opacity-50">
           {loadingSensors ? 'Refreshing...' : 'Refresh'}
         </button>
       </div>
 
+      <DeviceConnectionNotice token={token} />
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-4">
         <div className="rounded-3xl border border-slate-700 bg-slate-900/80 p-6">
           <p className="text-xs uppercase tracking-[0.3em] text-slate-500">Total Sensors</p>
@@ -205,6 +197,27 @@ export default function SensorsPage() {
 
       {error && (
         <div className="rounded-3xl border border-red-700 bg-red-900/20 p-4 text-red-300">{error}</div>
+      )}
+
+      {canManageDevices && (
+        <div className="flex justify-end">
+          <button onClick={() => { setEditorSensor(null); setShowDeviceEditor(true); }} className="rounded-xl bg-cyan-700 px-4 py-2 text-sm font-semibold text-white">
+            Add sensor
+          </button>
+        </div>
+      )}
+      {canManageDevices && showDeviceEditor && (
+        <DigitalTwinDeviceForm
+          key={editorSensor?.id || 'new-sensor'}
+          device={editorSensor}
+          defaultKind="sensor"
+          zones={zones}
+          token={token}
+          submitting={savingSensor}
+          lockKind
+          onSubmit={handleSaveSensor}
+          onCancel={() => { setEditorSensor(null); setShowDeviceEditor(false); }}
+        />
       )}
 
       <div className="grid gap-4 md:grid-cols-3 mb-6">
@@ -240,14 +253,10 @@ export default function SensorsPage() {
                 {filteredSensors.map((sensor) => (
                   <tr key={sensor.id} className="hover:bg-slate-800/40 transition-colors">
                     <td className="px-6 py-4 text-white font-medium">
-                      {editingSensorId === sensor.id ? (
-                        <input value={editSensorData.location} onChange={(e) => setEditSensorData({ ...editSensorData, location: e.target.value })} className="w-full rounded-md bg-slate-900 px-2 py-1 text-white border border-slate-700" />
-                      ) : (
-                        <div>
-                          <div>{sensor.name || `Sensor ${sensor.id}`}</div>
-                          <div className="text-xs text-slate-500">{sensor.location || 'Location unavailable'}</div>
-                        </div>
-                      )}
+                      <div>
+                        <div>{sensor.name || `Sensor ${sensor.id}`}</div>
+                        <div className="text-xs text-slate-500">{sensor.location || 'Location unavailable'}</div>
+                      </div>
                     </td>
                     <td className="px-6 py-4 text-slate-400">{sensor.type || 'Unknown'}</td>
                     <td className="px-6 py-4">
@@ -259,27 +268,14 @@ export default function SensorsPage() {
                     <td className="px-6 py-4 text-slate-400 text-xs">{sensor.value ?? 'N/A'} {sensor.unit || ''}<div className="text-[10px] text-cyan-300">{sensor.reading_status || 'No threshold status'}</div><div className="text-[10px] text-slate-500">{sensor.last_reading ? new Date(sensor.last_reading).toLocaleString() : 'No reading time'}</div></td>
                     <td className="px-6 py-4 text-slate-500 font-mono text-xs">{sensor.twin_id || sensor.id}</td>
                     <td className="px-6 py-4">
-                      {editingSensorId === sensor.id ? (
-                        <div className="flex gap-2">
-                          <button onClick={() => handleSaveSensor(sensor.id)} disabled={isSubmitting} className="rounded-xl bg-aegis-primary px-3 py-1 text-xs text-white disabled:opacity-50">Save</button>
-                          <button onClick={() => setEditingSensorId(null)} className="rounded-xl border border-slate-700 px-3 py-1 text-xs text-aegis-muted">Cancel</button>
-                        </div>
-                      ) : (
-                        <div className="flex gap-2">
-                          <button onClick={() => { setEditingSensorId(sensor.id); setEditSensorData({ name: sensor.name || '', zone_id: sensor.zone_id ?? '', value: sensor.value ?? '' }); }} className="rounded-xl border border-slate-700 px-3 py-1 text-xs text-aegis-muted hover:border-aegis-primary hover:text-aegis-primary">Edit</button>
+                      <div className="flex gap-2">
+                        {canManageDevices && (
+                          <button onClick={() => { setEditorSensor(sensor); setShowDeviceEditor(true); }} className="rounded-xl border border-slate-700 px-3 py-1 text-xs text-aegis-muted hover:border-aegis-primary hover:text-aegis-primary">Edit configuration</button>
+                        )}
+                        {canManageDevices && (
                           <button onClick={() => openDeleteSensorConfirm(sensor)} className="rounded-xl border border-rose-700 px-3 py-1 text-xs text-rose-400 hover:bg-rose-900/20">Delete</button>
-                        </div>
-                      )}
-                      {editingSensorId === sensor.id && (
-                        <div className="mt-2 grid gap-2">
-                          <input aria-label="Sensor name" value={editSensorData.name} onChange={(e) => setEditSensorData({ ...editSensorData, name: e.target.value })} className="w-full rounded-md bg-slate-900 px-2 py-1 text-white border border-slate-700" />
-                          <select aria-label="Sensor zone" value={editSensorData.zone_id} onChange={(e) => setEditSensorData({ ...editSensorData, zone_id: e.target.value })} className="w-full rounded-md bg-slate-900 px-2 py-1 text-white border border-slate-700">
-                            <option value="">Unassigned</option>
-                            {zones.map((zone) => <option key={zone.id} value={zone.id}>{zone.name}</option>)}
-                          </select>
-                          <input aria-label="Current sensor reading" type="number" step="any" value={editSensorData.value} onChange={(e) => setEditSensorData({ ...editSensorData, value: e.target.value })} className="w-full rounded-md bg-slate-900 px-2 py-1 text-white border border-slate-700" />
-                        </div>
-                      )}
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}

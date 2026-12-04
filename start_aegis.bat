@@ -62,6 +62,10 @@ if errorlevel 1 (
 
 echo.
 echo [3/4] Starting the Arduino gateway when configured...
+if /i "%AEGIS_SKIP_GATEWAY%"=="1" (
+  echo AEGIS_SKIP_GATEWAY=1. Hardware gateway explicitly skipped.
+  goto gateway_done
+)
 if not exist "%AEGIS_ROOT%.env" (
   echo Root .env is missing. Gateway skipped; create it from .env.example and set the gateway token.
   goto gateway_done
@@ -103,5 +107,5 @@ exit /b 0
 echo.
 echo Aegis startup stopped because a prerequisite or service failed.
 echo Read the messages above, correct the issue, then run start_aegis.bat again.
-pause
+if /i not "%AEGIS_NO_PAUSE%"=="1" pause
 exit /b 1

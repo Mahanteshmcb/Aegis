@@ -109,9 +109,6 @@ class TaskScheduler:
                 task.conflict_reason = "No idle robots available"
                 continue
 
-            task.status = "assigned"
-            self.assignments[task.task_id] = selected_robot
-
             response = self.connector.send_task(
                 task_id=task.task_id,
                 robot_id=selected_robot,
@@ -121,6 +118,20 @@ class TaskScheduler:
                 timeout_seconds=task.timeout_seconds,
                 metadata=task.metadata,
             )
+            accepted = (
+                isinstance(response, dict)
+                and response.get("source") != "fallback"
+                and response.get("task_id") == task.task_id
+                and response.get("result") == "SUCCESS"
+            )
+            if accepted:
+                task.status = "assigned"
+                self.assignments[task.task_id] = selected_robot
+            else:
+                task.status = "conflicted"
+                task.conflict_reason = (
+                    "Robotics service returned an unsuccessful or mismatched task result"
+                )
             assigned_tasks.append({
                 "task_id": task.task_id,
                 "robot_id": selected_robot,

@@ -5,7 +5,13 @@ __pycache__/
 __pypackages__/
 .env
 .env.*
+**/.env
+**/.env.*
 *.db
+**/*.db
+**/*.db-*
+**/*.sqlite3
+backups/
 docker-compose.yml
 .git/
 .gitignore

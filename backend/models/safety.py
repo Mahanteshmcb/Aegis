@@ -1,10 +1,53 @@
 """
 Safety models: SafetyRule, SafetyEvent, EmergencyStop
 """
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Boolean, Float, Text
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 from datetime import datetime
 from backend.database import Base
+
+
+class RecommendationFeedback(Base):
+    __tablename__ = "recommendation_feedback"
+    __table_args__ = (
+        CheckConstraint(
+            "action IN ('accept', 'reject', 'defer')",
+            name="ck_recommendation_feedback_action",
+        ),
+        Index(
+            "ix_recommendation_feedback_tenant_actor_created",
+            "tenant_id",
+            "actor_user_id",
+            "created_at",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False, index=True)
+    actor_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    actor_email = Column(String(255), nullable=False)
+    recommendation_id = Column(String(64), nullable=False, index=True)
+    action = Column(String(16), nullable=False)
+    reason = Column(Text, nullable=True)
+    consent_to_evaluation = Column(Boolean, nullable=False, default=False)
+    evidence_references = Column(JSON, nullable=False, default=list)
+    recommendation_snapshot = Column(JSON, nullable=True)
+    correction_of_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    retention_until = Column(DateTime, nullable=False, index=True)
 
 
 class SafetyRule(Base):
@@ -19,18 +62,35 @@ class SafetyRule(Base):
     threshold = Column(Float, nullable=False)
     severity = Column(String(50), default="warning")
     enabled = Column(Boolean, default=True)
+    source = Column(String(32), nullable=False, default="sensor")
+    aggregation = Column(String(16), nullable=False, default="latest")
+    window_seconds = Column(Integer, nullable=False, default=0)
+    hysteresis = Column(Float, nullable=False, default=0.0)
+    action_type = Column(String(32), nullable=False, default="block")
+    owner_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    version = Column(Integer, nullable=False, default=1)
+    cooldown_seconds = Column(Integer, nullable=False, default=0)
+    effective_at = Column(DateTime, nullable=True)
+    expires_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
 class SafetyEvent(Base):
     __tablename__ = "safety_events"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_safety_events_idempotency_key"),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False)
     rule_id = Column(Integer, ForeignKey("safety_rules.id"), nullable=True)
     message = Column(Text, nullable=False)
     severity = Column(String(50), default="warning")
+    rule_version = Column(Integer, nullable=True)
+    input_reference = Column(String(128), nullable=True)
+    decision = Column(String(16), nullable=True)
+    idempotency_key = Column(String(64), nullable=True, unique=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     rule = relationship("SafetyRule")

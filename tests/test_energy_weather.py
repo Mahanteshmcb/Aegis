@@ -1,5 +1,5 @@
 import pytest
-from jose import jwt
+import jwt
 
 from backend import models_db
 from backend.config import settings

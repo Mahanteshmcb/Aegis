@@ -66,6 +66,49 @@ class TestWasteManagement:
         assert len(containers) >= 1
         assert any(c["container_name"] == "Organic Waste Bin A1" for c in containers)
 
+    def test_waste_container_update_enforces_capacity_and_tenant_scope(self):
+        created = client.post(
+            "/api/v1/waste/containers",
+            json={
+                "container_name": "Editable bin",
+                "waste_type": "organic",
+                "capacity_kg": 100,
+                "location": "Zone A",
+            },
+            headers=self.headers,
+        )
+        assert created.status_code == 200
+        container_id = created.json()["id"]
+
+        updated = client.put(
+            f"/api/v1/waste/containers/{container_id}",
+            json={"container_name": "Compost bin", "current_load_kg": 50, "active": False},
+            headers=self.headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["container_name"] == "Compost bin"
+        assert updated.json()["current_load_kg"] == 50
+        assert updated.json()["active"] is False
+
+        over_capacity = client.put(
+            f"/api/v1/waste/containers/{container_id}",
+            json={"capacity_kg": 20},
+            headers=self.headers,
+        )
+        assert over_capacity.status_code == 422
+
+        other_tenant = create_tenant(self.db, "waste_other_edit_tenant")
+        other_user = create_operator_user(self.db, "other_waste_edit@test.com", other_tenant.id)
+        other_token = get_token_for_user(other_user)
+        cross_tenant = client.delete(
+            f"/api/v1/waste/containers/{container_id}",
+            headers={"Authorization": f"Bearer {other_token}"},
+        )
+        assert cross_tenant.status_code == 404
+
+        deleted = client.delete(f"/api/v1/waste/containers/{container_id}", headers=self.headers)
+        assert deleted.status_code == 200
+
     def test_waste_sorting_with_contamination_detection(self):
         """Test waste sorting with automatic contamination detection and quality scoring."""
         # Record clean sorting
@@ -228,6 +271,43 @@ class TestWasteManagement:
         hazardous_list = response.json()
         assert len(hazardous_list) >= 1
         assert any(h["chemical_name"] == "Pesticide Type A" for h in hazardous_list)
+
+    def test_hazardous_storage_update_keeps_metrics_in_sync(self):
+        created = client.post(
+            "/api/v1/waste/hazardous",
+            json={
+                "container_id": "HAZ-EDIT",
+                "chemical_name": "Cleaning solvent",
+                "chemical_type": "solvent",
+                "quantity_liters": 40,
+                "physical_state": "liquid",
+                "storage_location": "Hazmat cabinet",
+            },
+            headers=self.headers,
+        )
+        assert created.status_code == 200
+        storage_id = created.json()["id"]
+
+        updated = client.put(
+            f"/api/v1/waste/hazardous/{storage_id}",
+            json={"quantity_liters": 25, "is_sealed": False, "disposal_facility": "Licensed facility"},
+            headers=self.headers,
+        )
+        assert updated.status_code == 200
+        assert updated.json()["quantity_liters"] == 25
+        assert updated.json()["is_sealed"] is False
+        assert updated.json()["disposal_facility"] == "Licensed facility"
+
+        metrics = client.get("/api/v1/waste/metrics", headers=self.headers)
+        assert metrics.status_code == 200
+        assert metrics.json()["total_waste_collected_kg"] == 25
+        assert metrics.json()["hazardous_waste_kg"] == 25
+
+        deleted = client.delete(f"/api/v1/waste/hazardous/{storage_id}", headers=self.headers)
+        assert deleted.status_code == 200
+        metrics = client.get("/api/v1/waste/metrics", headers=self.headers)
+        assert metrics.json()["total_waste_collected_kg"] == 0
+        assert metrics.json()["hazardous_waste_kg"] == 0
 
     def test_complete_waste_workflow(self):
         """Integration test: complete workflow with all waste system types."""

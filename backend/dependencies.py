@@ -4,10 +4,11 @@ Reusable dependency injection components.
 """
 
 from typing import Generator, Dict, Any
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from sqlalchemy.orm import Session
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import InvalidTokenError
 from backend.config import settings
 from backend.database import SessionLocal
 from backend import models_db
@@ -22,7 +23,7 @@ def get_db() -> Generator[Session, None, None]:
     finally:
         db.close()
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="api/v1/auth/login", auto_error=False)
 
 BUILTIN_ROLE_PERMISSIONS = {
     "admin": {
@@ -75,7 +76,11 @@ def get_role_permissions(db: Session, tenant_id: int, role_key: str) -> set[str]
     return set(role.permissions or []) if role else None
 
 
-def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Dict[str, Any]:
+def get_current_user(
+    request: Request = None,
+    token: str | None = Depends(oauth2_scheme),
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
     """
     Get current authenticated user from JWT token.
     Returns a dictionary for compatibility with router logic.
@@ -85,12 +90,22 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         detail="Could not validate credentials",
         headers={"WWW-Authenticate": "Bearer"},
     )
+    if not token and request is not None:
+        token = request.cookies.get("aegis_access")
+    if not token:
+        raise credentials_exception
     try:
         payload = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
         sub_value: str = payload.get("sub")
         tenant_id: int = payload.get("tenant_id")
+        family_id = payload.get("sid")
         
-        if sub_value is None or tenant_id is None:
+        if (
+            sub_value is None
+            or tenant_id is None
+            or payload.get("token_use") != "access"
+            or not family_id
+        ):
             raise credentials_exception
             
         # FIX: Check if the sub claim is an email or an ID to prevent ValueError crashes
@@ -107,13 +122,15 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         
         if not user:
             raise credentials_exception
-        # Check session revocation status by token hash
         token_hash = hashlib.sha256(token.encode()).hexdigest()
-        try:
-            session_row = db.query(models_db.Session).filter(models_db.Session.token_hash == token_hash).first()
-        except Exception:
-            session_row = None
-        if session_row and session_row.revoked:
+        session_row = db.query(models_db.Session).filter(
+            models_db.Session.token_hash == token_hash,
+            models_db.Session.token_type == "access",
+            models_db.Session.family_id == family_id,
+            models_db.Session.user_id == user.id,
+            models_db.Session.tenant_id == user.tenant_id,
+        ).first()
+        if session_row is None or session_row.revoked:
             raise credentials_exception
 
         permissions = get_role_permissions(db, user.tenant_id, user.role) or set()
@@ -125,7 +142,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
             "email": user.email,
             "permissions": sorted(permissions),
         }
-    except (JWTError, ValueError) as e:
+    except (InvalidTokenError, ValueError) as e:
         print(f"Token Validation Error: {e}") # Optional: Helps with debugging in terminal
         raise credentials_exception
 

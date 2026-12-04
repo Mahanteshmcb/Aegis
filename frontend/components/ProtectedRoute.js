@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/router';
+import { getBrowserUser } from '../utils/api';
 
 export default function ProtectedRoute({ children, requiredRole = null }) {
   const router = useRouter();
@@ -7,53 +8,32 @@ export default function ProtectedRoute({ children, requiredRole = null }) {
   const [isAuthorized, setIsAuthorized] = useState(true);
 
   useEffect(() => {
-    const token = localStorage.getItem('aegis_token');
-    
-    if (!token) {
-      // No token? Send them to login immediately
-      router.push('/login');
-      return;
-    }
-
-    // If a role is required, fetch user data to check
-    if (requiredRole) {
-      const fetchUser = async () => {
-        try {
-          const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
-          const resp = await fetch(`${API_URL}/api/v1/auth/me`, {
-            method: 'GET',
-            headers: {
-              'Authorization': `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-          });
-
-          if (resp.status === 401) {
-            router.push('/login');
-            return;
-          }
-
-          if (!resp.ok) {
-            throw new Error('Failed to fetch user');
-          }
-
-          const user = await resp.json();
-          if (user.role === requiredRole || user.role === 'admin') {
-            setIsAuthorized(true);
-            setIsAuthenticated(true);
-          } else {
-            setIsAuthorized(false);
-            router.push('/');
-          }
-        } catch (err) {
-          console.error('Auth error:', err);
+    let active = true;
+    const fetchUser = async () => {
+      try {
+        const { user } = await getBrowserUser();
+        if (!active) return;
+        if (!user) {
           router.push('/login');
+          return;
         }
-      };
-      fetchUser();
-    } else {
-      setIsAuthenticated(true);
-    }
+        if (requiredRole && user.role !== requiredRole && user.role !== 'admin') {
+          setIsAuthorized(false);
+          router.push('/');
+          return;
+        }
+        setIsAuthorized(true);
+        setIsAuthenticated(true);
+      } catch (err) {
+        if (!active) return;
+        if (err.status !== 401) {
+          console.error('Auth error:', err);
+        }
+        router.push('/login');
+      }
+    };
+    fetchUser();
+    return () => { active = false; };
   }, [router, requiredRole]);
 
   // Show nothing while checking or if not authenticated

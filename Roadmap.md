@@ -1,9 +1,9 @@
 The day-based schedule below is the original project plan and is retained as
 historical scope. It is not the current completion status or implementation
-order. For the live progress record and prioritized remaining work—including
-the 3D scene editor first, then protocol/gRPC and Vryndara integration,
-safety-governed AI and rules, end-to-end verification, asset-by-asset hardware
-onboarding, and deployment last—see [plan.md](plan.md).
+order. See [plan.md](plan.md) for the V1 completion record,
+[plan_v2.md](plan_v2.md) for the proposed customer-focused software roadmap,
+and [plan_future.md](plan_future.md) for deferred deployment and hardware
+acceptance gates.
 
 ---
 

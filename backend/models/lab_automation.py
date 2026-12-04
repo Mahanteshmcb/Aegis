@@ -21,7 +21,9 @@ class AutomationDevice(Base):
     # required minimum role to operate this device (viewer/operator/admin)
     required_role = Column(String(30), default="operator")
     status = Column(String(30), default="offline")
+    commissioned = Column(Boolean, nullable=False, default=False, server_default="0")
     last_seen = Column(DateTime, nullable=True)
+    last_command_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     # relationships
@@ -40,6 +42,7 @@ class AutomationJob(Base):
     scheduled_at = Column(DateTime, nullable=True)
     cron = Column(String(120), nullable=True)  # optional cron expression for recurring jobs
     recurring = Column(Boolean, default=False)
+    operator_confirmed = Column(Boolean, nullable=False, default=False)
     status = Column(String(30), default="pending")  # pending, running, completed, failed, cancelled
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
@@ -52,7 +55,7 @@ class AutomationExecutionLog(Base):
     __tablename__ = "automation_execution_logs"
 
     id = Column(Integer, primary_key=True, index=True)
-    job_id = Column(Integer, ForeignKey("automation_jobs.id"), nullable=False)
+    job_id = Column(Integer, ForeignKey("automation_jobs.id"), nullable=True)
     device_id = Column(Integer, ForeignKey("automation_devices.id"), nullable=True)
     tenant_id = Column(Integer, ForeignKey("tenants.id"), nullable=False)
     status = Column(String(30), nullable=False)  # started, success, failure

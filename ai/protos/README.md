@@ -3,6 +3,28 @@
 ## Overview
 Comprehensive integration testing suite for validating gRPC contracts in the Aegis Biosphere Protocol. This framework provides end-to-end testing of sensor data streaming, robotic command execution, security validation, and performance benchmarking.
 
+## Vryndara kernel contract
+
+The Aegis client imports the checked-in `ai.protos.vryndara_*` bindings; it
+does not depend on a sibling Vryndara checkout. Agent registrations and routed
+signals identify their schema as `v1`. Routed signals carry the tenant ID,
+correlation ID, and trace ID when available. The kernel must authorize the
+registered Aegis service identity for each tenant; the tenant field alone is
+not an authorization mechanism.
+
+Before accepting published requests, the kernel's `Subscribe` stream must
+send a `Signal` with `type="SUBSCRIBED"`. This is the stream-ready handshake;
+the client rejects requests until it arrives. Request `Signal.id` values are
+the correlation key for responses. The kernel must reply with a signal whose
+type is `TASK_RESULT`, source is the requested Vryndara agent, target is the
+Aegis service, and correlation ID matches the request. JSON payloads are
+decoded; plain-text agent results are exposed as a `content` field.
+Unsupported health RPCs are not assumed:
+connectivity checks verify registration and the subscription-ready handshake.
+Older kernels may
+ignore added protobuf fields, but tenant routing and stream handshake behavior
+require an implementation that supports those contract semantics.
+
 ## Architecture
 
 ### Mock Clients & Simulators
@@ -229,22 +251,96 @@ pytest-xdist>=3.0.0
 
 ## Protobuf Compilation
 
-### Compile Proto Files
+### Reproducible generation
 ```bash
-# Compile sensors.proto
-python -m grpc_tools.protoc --proto_path=ai/protos --python_out=ai/protos --grpc_python_out=ai/protos ai/protos/sensors.proto
+# Regenerate checked-in bindings for all four schemas
+python scripts/generate_protos.py
 
-# Compile robotics.proto
-python -m grpc_tools.protoc --proto_path=ai/protos --python_out=ai/protos --grpc_python_out=ai/protos ai/protos/robotics.proto
-
-# Compile vryndara.proto
-python -m grpc_tools.protoc --proto_path=ai/protos --python_out=ai/protos --grpc_python_out=ai/protos ai/protos/vryndara.proto
+# CI / local stale-binding check (does not modify files)
+python scripts/generate_protos.py --check
 ```
 
 ### Generated Files
+- `device_pb2.py` and `device_pb2_grpc.py`: versioned canonical device envelope and gateway contracts
 - `sensors_pb2.py`: Protocol buffer message classes
 - `sensors_pb2_grpc.py`: gRPC service stubs and servicer classes
 - `robotics_pb2.py`: Robotics protocol buffer messages
 - `robotics_pb2_grpc.py`: Robotics gRPC service classes
 - `vryndara_pb2.py`: Vryndara AI kernel messages
 - `vryndara_pb2_grpc.py`: Vryndara gRPC service classes
+
+The generator is pinned by `backend/requirements.txt` (`grpcio-tools==1.80.0`);
+regenerate and check bindings with that environment so compiler output is
+reproducible.
+
+## Canonical device envelope v1
+
+`device.proto` uses the package `aegis.device.v1`. `DeviceIdentity` carries
+the stable device ID and tenant/optional zone scope. Tenant scope in a
+message is **not authentication**: remote gateways must use mTLS service
+identity and authorize that identity for the device and tenant before
+processing a message.
+
+`TelemetryEnvelope` carries metric, finite numeric value, unit, UTC
+`observed_at`, timestamp provenance, and optional correlation/trace IDs.
+Device-provided timestamps use `DEVICE_REPORTED`; gateways that must supply a
+missing timestamp use receipt time and `GATEWAY_RECEIVED`. A missing time must
+never be described as a device measurement time.
+
+The tenant-authenticated `POST /api/v1/digital-twin/devices/{id}/telemetry`
+endpoint accepts either the existing flat adapter payload or the canonical
+protobuf JSON envelope (including protobuf JSON camelCase field names). The
+route resolves the device inside the caller's tenant before validating the
+envelope identity, then persists history, evaluates thresholds, and publishes
+the resulting tenant-scoped realtime events. Canonical payloads must have
+`schemaVersion: 1`, a complete matching device identity, metric, unit,
+timestamp source, and a reported timestamp when `DEVICE_REPORTED` is used.
+
+`CommandEnvelope` carries a unique `command_id`, idempotency key, UTC issue
+time, command parameters, and correlation/trace IDs. Retries reuse the same
+command ID/idempotency key. A `CommandAcknowledgement` distinguishes service
+acceptance from device confirmation; only a matching command/device
+acknowledgment can be treated as delivery evidence. Errors use gRPC status
+codes and the shared `CommandErrorCode` enum where a response is available.
+
+All values use the unit string explicitly supplied by the device/adapter;
+coordinates in the existing robotics contract are meters. Status/freshness
+are observations, not proof of connectivity: consumers use the service
+health result and timestamp provenance and enforce their own stale-data
+limits.
+
+## Runtime and trust boundaries
+
+The robotics service started by the backend and the standalone sensor
+services are software simulators. Insecure gRPC is accepted only on
+`localhost`/literal loopback. Non-loopback gRPC requires server certificate,
+server private key, and client CA, with client certificate verification
+enabled; clients require root CA plus client certificate and key. Configure
+certificate file paths with `GRPC_SERVER_CERTIFICATE`,
+`GRPC_SERVER_PRIVATE_KEY`, `GRPC_CLIENT_CA`, `GRPC_ROOT_CERTIFICATES`,
+`GRPC_CLIENT_CERTIFICATE`, and `GRPC_CLIENT_PRIVATE_KEY`. Do not expose demo
+services as physical hardware or put secrets in message fields.
+
+Current runtime inventory and limits are tracked in [plan.md](../../plan.md).
+
+The sensor-management service includes the additive
+`GetSensorHealth(SensorHealthRequest)` RPC. It requires `schema_version: 1`,
+looks up the exact registered `sensor_id`, returns `NOT_FOUND` for unknown
+identities, and does not synthesize offline/zero-valued sensor readings.
+Existing `GetMycelialProbeHealth` and `GetAcousticSensorHealth` RPCs remain for
+compatibility with their earlier location-based contract.
+
+## Protocol selection boundaries
+
+| Transport | Intended responsibility | Current evidence/limit |
+|---|---|---|
+| Serial | Local microcontroller or gateway links | Adapter exists, but a device-specific driver and physical commissioning are required. |
+| MQTT | Brokered telemetry/events where device and broker support it | Adapter exists; broker identity, topic ACLs, delivery/QoS policy, and a live broker are deployment-specific. |
+| Modbus | Supported industrial registers/coils through a configured gateway | No commissioned Modbus asset/driver is certified here. |
+| REST | Explicit HTTP integrations with documented schemas and credentials | Existing API integrations are separate from physical-device support. |
+| gRPC/protobuf | Typed service-to-service and gateway RPC/streaming | Robotics and sensor demo services are simulations; Vryndara is external. |
+
+The transport name does not establish a device capability. Select an adapter
+only after recording a device model, supported operations, units, identity,
+and measured safety limits. Do not select Modbus, MQTT, or a physical serial
+driver just because a device is marketed as IoT-compatible.

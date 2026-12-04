@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from backend.config import settings
 from backend.dependencies import get_current_user, get_db, require_permission
 from backend.models.digital_twin import DigitalTwinDevice
-from backend.models_db import DigitalTwinMedia, DigitalTwinTelemetry
+from backend.models_db import AuditLog, DigitalTwinMedia, DigitalTwinTelemetry
 
 router = APIRouter(prefix="/api/v1/digital-twin", tags=["digital-twin-history"])
 ALLOWED_MEDIA_TYPES = {
@@ -63,6 +63,45 @@ def list_device_history(
     }
 
 
+@router.get("/devices/{device_id}/commands")
+def list_device_command_history(
+    device_id: int,
+    limit: int = Query(default=50, ge=1, le=200),
+    current_user=Depends(require_permission("audit.read")),
+    db: Session = Depends(get_db),
+):
+    tenant_id = current_user["tenant_id"]
+    device = _get_device(db, tenant_id, device_id)
+    rows = db.query(AuditLog).filter(
+        AuditLog.tenant_id == tenant_id,
+        AuditLog.entity_type == device.kind,
+        AuditLog.entity_id == device.device_id,
+        AuditLog.event_type.in_({
+            "device_commanded",
+            "device_interlock_activated",
+            "device_interlock_cleared",
+        }),
+    ).order_by(AuditLog.created_at.desc(), AuditLog.id.desc()).limit(limit).all()
+    return {
+        "device_id": device.device_id,
+        "data": [
+            {
+                "id": row.id,
+                "event_type": row.event_type,
+                "actor_email": row.actor_email,
+                "outcome": row.outcome,
+                "created_at": row.created_at.isoformat() if row.created_at else None,
+                "details": {
+                    key: (row.details or {}).get(key)
+                    for key in ("command", "parameters", "delivery", "interlocked", "interlock_reason")
+                    if key in (row.details or {})
+                },
+            }
+            for row in rows
+        ],
+    }
+
+
 @router.get("/devices/{device_id}/media")
 def list_device_media(
     device_id: int,
@@ -98,6 +137,14 @@ async def upload_device_media(
     current_user=Depends(require_permission("devices.manage")),
     db: Session = Depends(get_db),
 ):
+    if (
+        not settings.digital_twin_media_uploads_enabled
+        or not settings.digital_twin_media_persistent_storage
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="Camera media uploads are disabled because this deployment has no persistent media storage",
+        )
     device = _get_device(db, current_user["tenant_id"], device_id)
     if "camera" not in device.device_type.casefold():
         raise HTTPException(status_code=422, detail="Media can only be attached to a camera device")
@@ -153,6 +200,16 @@ async def upload_device_media(
         )
         db.refresh(media)
         return _media_metadata(media)
+    except OSError as storage_error:
+        if temporary.exists():
+            temporary.unlink()
+        if target.exists():
+            target.unlink()
+        db.rollback()
+        raise HTTPException(
+            status_code=507,
+            detail="Persistent media storage is unavailable or full",
+        ) from storage_error
     except Exception:
         if temporary.exists():
             temporary.unlink()

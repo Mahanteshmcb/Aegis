@@ -10,7 +10,7 @@ export default function WeatherCard() {
   const [message, setMessage] = useState('');
   const [ingesting, setIngesting] = useState(false);
 
-  const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+  const token = null;
 
   const fetchWeatherInfo = async () => {
     setLoading(true);

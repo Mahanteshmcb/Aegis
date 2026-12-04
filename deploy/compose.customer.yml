@@ -1,0 +1,8 @@
+# Add this overlay for a local, simulation-only workstation installation.
+services:
+  postgres:
+    environment:
+      AEGIS_MIGRATOR_PASSWORD: ${AEGIS_MIGRATOR_PASSWORD:?Set the local migration password}
+      AEGIS_APP_PASSWORD: ${AEGIS_APP_PASSWORD:?Set the local runtime password}
+    volumes:
+      - ./deploy/customer/roles.sql:/docker-entrypoint-initdb.d/10-aegis-roles.sql:ro

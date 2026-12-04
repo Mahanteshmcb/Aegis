@@ -17,6 +17,7 @@ from backend.models.water import (
     WaterQualityReading,
     WaterRecyclingLoop,
 )
+from backend.models.zones import Zone
 from backend.services.domain_simulation import advance_water_simulation
 
 router = APIRouter(prefix="/api/v1/water", tags=["water"])
@@ -44,8 +45,10 @@ class SimulationAdvanceRequest(BaseModel):
 class WaterCollectionSystemRequest(BaseModel):
     system_name: str
     collection_type: str
-    capacity_liters: float
+    capacity_liters: float = Field(gt=0)
     location: Optional[str] = None
+    current_volume_liters: float = Field(default=0, ge=0)
+    active: bool = True
 
 
 class WaterCollectionSystemResponse(BaseModel):
@@ -59,11 +62,24 @@ class WaterCollectionSystemResponse(BaseModel):
     last_emptied: Optional[str]
 
 
+class WaterCollectionSystemUpdate(BaseModel):
+    system_name: Optional[str] = None
+    collection_type: Optional[str] = None
+    capacity_liters: Optional[float] = Field(default=None, gt=0)
+    current_volume_liters: Optional[float] = Field(default=None, ge=0)
+    active: Optional[bool] = None
+    location: Optional[str] = None
+
+
 class WaterPurificationUnitRequest(BaseModel):
     unit_name: str
     purification_type: str
     flow_rate_lpm: Optional[float] = None
     efficiency_percent: Optional[float] = 95.0
+    status: str = "ready"
+    input_volume_liters: float = Field(default=0, ge=0)
+    output_volume_liters: float = Field(default=0, ge=0)
+    maintenance_interval_days: int = Field(default=30, gt=0)
 
 
 class WaterPurificationUnitResponse(BaseModel):
@@ -76,6 +92,18 @@ class WaterPurificationUnitResponse(BaseModel):
     input_volume_liters: float
     output_volume_liters: float
     last_maintenance: Optional[str]
+    maintenance_interval_days: int = 30
+
+
+class WaterPurificationUnitUpdate(BaseModel):
+    unit_name: Optional[str] = None
+    purification_type: Optional[str] = None
+    status: Optional[str] = None
+    flow_rate_lpm: Optional[float] = Field(default=None, gt=0)
+    efficiency_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    input_volume_liters: Optional[float] = Field(default=None, ge=0)
+    output_volume_liters: Optional[float] = Field(default=None, ge=0)
+    maintenance_interval_days: Optional[int] = Field(default=None, gt=0)
 
 
 class IrrigationSystemRequest(BaseModel):
@@ -85,6 +113,8 @@ class IrrigationSystemRequest(BaseModel):
     scheduled_frequency_minutes: Optional[int] = None
     water_per_cycle_liters: Optional[float] = None
     soil_moisture_target_percent: Optional[float] = 60.0
+    status: str = "idle"
+    optimization_enabled: bool = True
 
 
 class IrrigationSystemResponse(BaseModel):
@@ -97,6 +127,19 @@ class IrrigationSystemResponse(BaseModel):
     next_scheduled_watering: Optional[str]
     water_per_cycle_liters: Optional[float]
     optimization_enabled: bool
+    zone_id: Optional[int] = None
+    soil_moisture_target_percent: float = 60.0
+
+
+class IrrigationSystemUpdate(BaseModel):
+    system_name: Optional[str] = None
+    irrigation_type: Optional[str] = None
+    zone_id: Optional[int] = None
+    status: Optional[str] = None
+    scheduled_frequency_minutes: Optional[int] = Field(default=None, gt=0)
+    water_per_cycle_liters: Optional[float] = Field(default=None, ge=0)
+    optimization_enabled: Optional[bool] = None
+    soil_moisture_target_percent: Optional[float] = Field(default=None, ge=0, le=100)
 
 
 class WaterQualityReadingRequest(BaseModel):
@@ -134,6 +177,10 @@ class WaterRecyclingLoopRequest(BaseModel):
     loop_type: str
     source_system: Optional[str] = None
     destination_system: Optional[str] = None
+    active: bool = True
+    daily_recycled_liters: float = Field(default=0, ge=0)
+    total_recycled_liters: float = Field(default=0, ge=0)
+    efficiency_percent: float = Field(default=85, ge=0, le=100)
 
 
 class WaterRecyclingLoopResponse(BaseModel):
@@ -144,9 +191,43 @@ class WaterRecyclingLoopResponse(BaseModel):
     daily_recycled_liters: float
     total_recycled_liters: float
     efficiency_percent: float
+    source_system: Optional[str] = None
+    destination_system: Optional[str] = None
+
+
+class WaterRecyclingLoopUpdate(BaseModel):
+    loop_name: Optional[str] = None
+    loop_type: Optional[str] = None
+    source_system: Optional[str] = None
+    destination_system: Optional[str] = None
+    active: Optional[bool] = None
+    daily_recycled_liters: Optional[float] = Field(default=None, ge=0)
+    total_recycled_liters: Optional[float] = Field(default=None, ge=0)
+    efficiency_percent: Optional[float] = Field(default=None, ge=0, le=100)
 
 
 # --- ENDPOINTS ---
+
+
+def _tenant_record(db: Session, model, record_id: int, tenant_id: int, label: str):
+    record = (
+        db.query(model)
+        .filter(model.id == record_id, model.tenant_id == tenant_id)
+        .first()
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+    return record
+
+
+def _apply_updates(record, payload: BaseModel, nullable_fields: set[str] | None = None) -> dict:
+    updates = payload.model_dump(exclude_unset=True)
+    nullable_fields = nullable_fields or set()
+    for field, value in updates.items():
+        if value is None and field not in nullable_fields:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+        setattr(record, field, value)
+    return updates
 
 @router.get("/collection", response_model=List[WaterCollectionSystemResponse])
 def list_collection_systems(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
@@ -181,8 +262,12 @@ def create_collection_system(
         system_name=payload.system_name,
         collection_type=payload.collection_type,
         capacity_liters=payload.capacity_liters,
+        current_volume_liters=payload.current_volume_liters,
+        active=payload.active,
         location=payload.location,
     )
+    if system.current_volume_liters > system.capacity_liters:
+        raise HTTPException(status_code=422, detail="Current volume cannot exceed collection capacity")
     db.add(system)
     db.commit()
     db.refresh(system)
@@ -200,6 +285,52 @@ def create_collection_system(
         "location": system.location,
         "last_emptied": None,
     }
+
+
+@router.put("/collection/{system_id}", response_model=WaterCollectionSystemResponse)
+def update_collection_system(
+    system_id: int,
+    payload: WaterCollectionSystemUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    system = _tenant_record(db, WaterCollectionSystem, system_id, current_user["tenant_id"], "Collection system")
+    updates = payload.model_dump(exclude_unset=True)
+    if any(value is None for field, value in updates.items() if field not in {"location"}):
+        raise HTTPException(status_code=422, detail="Required collection system fields cannot be null")
+    capacity = updates.get("capacity_liters", system.capacity_liters)
+    current_volume = updates.get("current_volume_liters", system.current_volume_liters)
+    if current_volume > capacity:
+        raise HTTPException(status_code=422, detail="Current volume cannot exceed collection capacity")
+    for field, value in updates.items():
+        setattr(system, field, value)
+    db.commit()
+    db.refresh(system)
+    _record_water_action(db, current_user, "water_collection_updated", "water_collection_system", system.id, updates)
+    return {
+        "id": system.id,
+        "system_name": system.system_name,
+        "collection_type": system.collection_type,
+        "capacity_liters": system.capacity_liters,
+        "current_volume_liters": system.current_volume_liters,
+        "active": system.active,
+        "location": system.location,
+        "last_emptied": system.last_emptied.isoformat() if system.last_emptied else None,
+    }
+
+
+@router.delete("/collection/{system_id}")
+def delete_collection_system(
+    system_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    system = _tenant_record(db, WaterCollectionSystem, system_id, current_user["tenant_id"], "Collection system")
+    details = {"name": system.system_name, "collection_type": system.collection_type}
+    db.delete(system)
+    db.commit()
+    _record_water_action(db, current_user, "water_collection_deleted", "water_collection_system", system_id, details)
+    return {"message": "Collection system deleted"}
 
 
 @router.get("/purification", response_model=List[WaterPurificationUnitResponse])
@@ -220,6 +351,7 @@ def list_purification_units(db: Session = Depends(get_db), current_user=Depends(
             "input_volume_liters": u.input_volume_liters,
             "output_volume_liters": u.output_volume_liters,
             "last_maintenance": u.last_maintenance.isoformat() if u.last_maintenance else None,
+            "maintenance_interval_days": u.maintenance_interval_days,
         }
         for u in units
     ]
@@ -237,6 +369,10 @@ def create_purification_unit(
         purification_type=payload.purification_type,
         flow_rate_lpm=payload.flow_rate_lpm,
         efficiency_percent=payload.efficiency_percent,
+        status=payload.status,
+        input_volume_liters=payload.input_volume_liters,
+        output_volume_liters=payload.output_volume_liters,
+        maintenance_interval_days=payload.maintenance_interval_days,
     )
     db.add(unit)
     db.commit()
@@ -255,7 +391,48 @@ def create_purification_unit(
         "input_volume_liters": unit.input_volume_liters,
         "output_volume_liters": unit.output_volume_liters,
         "last_maintenance": None,
+        "maintenance_interval_days": unit.maintenance_interval_days,
     }
+
+
+@router.put("/purification/{unit_id}", response_model=WaterPurificationUnitResponse)
+def update_purification_unit(
+    unit_id: int,
+    payload: WaterPurificationUnitUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    unit = _tenant_record(db, WaterPurificationUnit, unit_id, current_user["tenant_id"], "Purification unit")
+    updates = _apply_updates(unit, payload, {"flow_rate_lpm"})
+    db.commit()
+    db.refresh(unit)
+    _record_water_action(db, current_user, "water_purification_unit_updated", "water_purification_unit", unit.id, updates)
+    return {
+        "id": unit.id,
+        "unit_name": unit.unit_name,
+        "purification_type": unit.purification_type,
+        "status": unit.status,
+        "flow_rate_lpm": unit.flow_rate_lpm,
+        "efficiency_percent": unit.efficiency_percent,
+        "input_volume_liters": unit.input_volume_liters,
+        "output_volume_liters": unit.output_volume_liters,
+        "last_maintenance": unit.last_maintenance.isoformat() if unit.last_maintenance else None,
+        "maintenance_interval_days": unit.maintenance_interval_days,
+    }
+
+
+@router.delete("/purification/{unit_id}")
+def delete_purification_unit(
+    unit_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    unit = _tenant_record(db, WaterPurificationUnit, unit_id, current_user["tenant_id"], "Purification unit")
+    details = {"name": unit.unit_name, "purification_type": unit.purification_type}
+    db.delete(unit)
+    db.commit()
+    _record_water_action(db, current_user, "water_purification_unit_deleted", "water_purification_unit", unit_id, details)
+    return {"message": "Purification unit deleted"}
 
 
 @router.get("/irrigation", response_model=List[IrrigationSystemResponse])
@@ -276,6 +453,8 @@ def list_irrigation_systems(db: Session = Depends(get_db), current_user=Depends(
             "next_scheduled_watering": s.next_scheduled_watering.isoformat() if s.next_scheduled_watering else None,
             "water_per_cycle_liters": s.water_per_cycle_liters,
             "optimization_enabled": s.optimization_enabled,
+            "zone_id": s.zone_id,
+            "soil_moisture_target_percent": s.soil_moisture_target_percent,
         }
         for s in systems
     ]
@@ -287,6 +466,12 @@ def create_irrigation_system(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user),
 ):
+    if payload.zone_id is not None:
+        zone = db.query(Zone).filter(
+            Zone.id == payload.zone_id, Zone.tenant_id == current_user["tenant_id"]
+        ).first()
+        if not zone:
+            raise HTTPException(status_code=422, detail="Zone not found for this tenant")
     system = IrrigationSystem(
         tenant_id=current_user["tenant_id"],
         system_name=payload.system_name,
@@ -295,6 +480,8 @@ def create_irrigation_system(
         scheduled_frequency_minutes=payload.scheduled_frequency_minutes,
         water_per_cycle_liters=payload.water_per_cycle_liters,
         soil_moisture_target_percent=payload.soil_moisture_target_percent,
+        status=payload.status,
+        optimization_enabled=payload.optimization_enabled,
     )
     db.add(system)
     db.commit()
@@ -313,7 +500,56 @@ def create_irrigation_system(
         "next_scheduled_watering": None,
         "water_per_cycle_liters": system.water_per_cycle_liters,
         "optimization_enabled": system.optimization_enabled,
+        "zone_id": system.zone_id,
+        "soil_moisture_target_percent": system.soil_moisture_target_percent,
     }
+
+
+@router.put("/irrigation/{system_id}", response_model=IrrigationSystemResponse)
+def update_irrigation_system(
+    system_id: int,
+    payload: IrrigationSystemUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    system = _tenant_record(db, IrrigationSystem, system_id, current_user["tenant_id"], "Irrigation system")
+    updates = _apply_updates(system, payload, {"zone_id", "scheduled_frequency_minutes", "water_per_cycle_liters"})
+    if updates.get("zone_id"):
+        zone = db.query(Zone).filter(
+            Zone.id == updates["zone_id"], Zone.tenant_id == current_user["tenant_id"]
+        ).first()
+        if not zone:
+            raise HTTPException(status_code=422, detail="Zone not found for this tenant")
+    db.commit()
+    db.refresh(system)
+    _record_water_action(db, current_user, "water_irrigation_system_updated", "irrigation_system", system.id, updates)
+    return {
+        "id": system.id,
+        "system_name": system.system_name,
+        "irrigation_type": system.irrigation_type,
+        "status": system.status,
+        "scheduled_frequency_minutes": system.scheduled_frequency_minutes,
+        "last_watering": system.last_watering.isoformat() if system.last_watering else None,
+        "next_scheduled_watering": system.next_scheduled_watering.isoformat() if system.next_scheduled_watering else None,
+        "water_per_cycle_liters": system.water_per_cycle_liters,
+        "optimization_enabled": system.optimization_enabled,
+        "zone_id": system.zone_id,
+        "soil_moisture_target_percent": system.soil_moisture_target_percent,
+    }
+
+
+@router.delete("/irrigation/{system_id}")
+def delete_irrigation_system(
+    system_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    system = _tenant_record(db, IrrigationSystem, system_id, current_user["tenant_id"], "Irrigation system")
+    details = {"name": system.system_name, "irrigation_type": system.irrigation_type}
+    db.delete(system)
+    db.commit()
+    _record_water_action(db, current_user, "water_irrigation_system_deleted", "irrigation_system", system_id, details)
+    return {"message": "Irrigation system deleted"}
 
 
 @router.post("/quality", response_model=WaterQualityReadingResponse)
@@ -423,6 +659,8 @@ def list_recycling_loops(db: Session = Depends(get_db), current_user=Depends(get
             "daily_recycled_liters": l.daily_recycled_liters,
             "total_recycled_liters": l.total_recycled_liters,
             "efficiency_percent": l.efficiency_percent,
+            "source_system": l.source_system,
+            "destination_system": l.destination_system,
         }
         for l in loops
     ]
@@ -440,6 +678,10 @@ def create_recycling_loop(
         loop_type=payload.loop_type,
         source_system=payload.source_system,
         destination_system=payload.destination_system,
+        active=payload.active,
+        daily_recycled_liters=payload.daily_recycled_liters,
+        total_recycled_liters=payload.total_recycled_liters,
+        efficiency_percent=payload.efficiency_percent,
     )
     db.add(loop)
     db.commit()
@@ -456,7 +698,48 @@ def create_recycling_loop(
         "daily_recycled_liters": loop.daily_recycled_liters,
         "total_recycled_liters": loop.total_recycled_liters,
         "efficiency_percent": loop.efficiency_percent,
+        "source_system": loop.source_system,
+        "destination_system": loop.destination_system,
     }
+
+
+@router.put("/recycling/{loop_id}", response_model=WaterRecyclingLoopResponse)
+def update_recycling_loop(
+    loop_id: int,
+    payload: WaterRecyclingLoopUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    loop = _tenant_record(db, WaterRecyclingLoop, loop_id, current_user["tenant_id"], "Recycling loop")
+    updates = _apply_updates(loop, payload, {"source_system", "destination_system"})
+    db.commit()
+    db.refresh(loop)
+    _record_water_action(db, current_user, "water_recycling_loop_updated", "water_recycling_loop", loop.id, updates)
+    return {
+        "id": loop.id,
+        "loop_name": loop.loop_name,
+        "loop_type": loop.loop_type,
+        "active": loop.active,
+        "daily_recycled_liters": loop.daily_recycled_liters,
+        "total_recycled_liters": loop.total_recycled_liters,
+        "efficiency_percent": loop.efficiency_percent,
+        "source_system": loop.source_system,
+        "destination_system": loop.destination_system,
+    }
+
+
+@router.delete("/recycling/{loop_id}")
+def delete_recycling_loop(
+    loop_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    loop = _tenant_record(db, WaterRecyclingLoop, loop_id, current_user["tenant_id"], "Recycling loop")
+    details = {"name": loop.loop_name, "loop_type": loop.loop_type}
+    db.delete(loop)
+    db.commit()
+    _record_water_action(db, current_user, "water_recycling_loop_deleted", "water_recycling_loop", loop_id, details)
+    return {"message": "Recycling loop deleted"}
 
 
 @router.post("/simulation/advance")

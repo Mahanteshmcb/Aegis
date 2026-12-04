@@ -1,0 +1,42 @@
+# Load after docker-compose.yml for a workstation-only production stack.
+services:
+  postgres:
+    restart: unless-stopped
+  backend:
+    ports: !reset []
+    restart: unless-stopped
+    environment:
+      DIGITAL_TWIN_MEDIA_DIR: /app/storage/digital-twin-media
+    volumes:
+      - type: bind
+        source: "${AEGIS_PILOT_MEDIA_DIR:?Set the existing local media directory}"
+        target: /app/storage/digital-twin-media
+        bind:
+          create_host_path: false
+  frontend:
+    ports: !reset []
+    restart: unless-stopped
+  edge:
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile.local
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+        restart: true
+      frontend:
+        condition: service_started
+        restart: true
+    ports:
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - type: bind
+        source: "${AEGIS_LOCAL_TLS_DIR:?Set the local directory containing pilot.crt and pilot.key}"
+        target: /etc/nginx/tls
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - aegis-network

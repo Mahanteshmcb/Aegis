@@ -5,19 +5,13 @@ import { Box3, Vector3 } from 'three';
 import EstateEnvironmentAssets from './EstateEnvironmentAssets';
 import EstateMasterLayout from './EstateMasterLayout';
 
-const FARMHOUSE_MODEL = '/models/CesiumMilkTruck.glb';
-const FIELD_VEHICLE_MODEL = '/models/ToyCar.glb';
+const FIELD_VEHICLE_MODEL = '/assets/polyhaven/covered_car/covered_car.gltf';
 const TOY_CAR_MODEL = '/models/ToyCar.glb';
-const FOREST_ASSET_MODEL = '/models/Fox.glb';
-const HELMET_MODEL = '/models/DamagedHelmet.glb';
-const PANEL_CRATE_MODEL = '/models/BoxTextured.glb';
+const FOREST_ASSET_MODEL = '/assets/kenney/nature-kit/Models/GLTF%20format/tree_oak.glb';
 
-useGLTF.preload(FARMHOUSE_MODEL);
 useGLTF.preload(FIELD_VEHICLE_MODEL);
 useGLTF.preload(TOY_CAR_MODEL);
 useGLTF.preload(FOREST_ASSET_MODEL);
-useGLTF.preload(HELMET_MODEL);
-useGLTF.preload(PANEL_CRATE_MODEL);
 
 function normalizeScene(scene, targetHeight = 2) {
   const cloned = scene.clone(true);
@@ -134,7 +128,22 @@ function IrrigationPump({ position = [-8, 0, 10] }) {
 }
 
 function Farmhouse({ position = [0, 0, 0] }) {
-  return <ModelAsset url={FARMHOUSE_MODEL} position={position} rotation={[0, Math.PI / 4, 0]} targetHeight={4} scale={1.2} />;
+  return (
+    <group position={position} rotation={[0, Math.PI / 4, 0]}>
+      <mesh position={[0, 1.2, 0]} castShadow receiveShadow>
+        <boxGeometry args={[5, 2.4, 4]} />
+        <meshStandardMaterial color="#d6c6a5" roughness={0.88} />
+      </mesh>
+      <mesh position={[0, 2.8, 0]} rotation={[0, Math.PI / 4, 0]} castShadow receiveShadow>
+        <coneGeometry args={[3.4, 1.6, 4]} />
+        <meshStandardMaterial color="#7f3f2f" roughness={0.9} />
+      </mesh>
+      <mesh position={[0, 0.8, 2.01]} castShadow>
+        <boxGeometry args={[0.8, 1.6, 0.08]} />
+        <meshStandardMaterial color="#543b2a" roughness={0.86} />
+      </mesh>
+    </group>
+  );
 }
 
 function FieldVehicle({ position = [0, 0, 0], active = false }) {
@@ -164,16 +173,32 @@ function FieldVehicle({ position = [0, 0, 0], active = false }) {
   );
 }
 
-function FoxAsset({ position = [12, 0, -2] }) {
+function TreeAsset({ position = [12, 0, -2] }) {
   return <ModelAsset url={FOREST_ASSET_MODEL} position={position} rotation={[0, Math.PI * 1.1, 0]} targetHeight={2.2} />;
 }
 
-function HelmetSilo({ position = [8, 0, 6] }) {
-  return <ModelAsset url={HELMET_MODEL} position={[position[0], 0, position[2]]} rotation={[0, Math.PI / 1.5, 0]} targetHeight={2.5} scale={1.1} />;
+function SiloAsset({ position = [8, 0, 6] }) {
+  return (
+    <group position={[position[0], 0, position[2]]}>
+      <mesh position={[0, 1.1, 0]} castShadow receiveShadow>
+        <cylinderGeometry args={[0.8, 0.9, 2.2, 16]} />
+        <meshStandardMaterial color="#94a3b8" metalness={0.42} roughness={0.55} />
+      </mesh>
+      <mesh position={[0, 2.35, 0]} castShadow>
+        <coneGeometry args={[0.85, 0.5, 16]} />
+        <meshStandardMaterial color="#64748b" metalness={0.35} roughness={0.6} />
+      </mesh>
+    </group>
+  );
 }
 
 function AssetCrate({ position = [0, 0, 0], scale = [0.7, 0.7, 0.7], rotation = [0, 0, 0] }) {
-  return <ModelAsset url={PANEL_CRATE_MODEL} position={position} rotation={rotation} targetHeight={1.8} scale={0.75} />;
+  return (
+    <mesh position={position} scale={scale} rotation={rotation} castShadow receiveShadow>
+      <boxGeometry args={[1.8, 1.8, 1.8]} />
+      <meshStandardMaterial color="#9a6b3f" roughness={0.92} />
+    </mesh>
+  );
 }
 
 function ZoneVolume({ zone, selected, hovered, onClick, onHover }) {
@@ -333,7 +358,7 @@ export default function DigitalTwinScene({ robots = [], sensors = [], zones = []
   const handleHover = (entity) => setHoveredEntity(entity);
 
   return (
-    <div className="aegis-canvas-shell relative w-full h-full min-h-[360px] overflow-hidden rounded-3xl border border-cyan-500/20 bg-slate-950 shadow-[0_0_30px_rgba(34,211,238,0.10)]">
+    <div className="aegis-canvas-shell relative w-full h-full min-h-90 overflow-hidden rounded-3xl border border-cyan-500/20 bg-slate-950 shadow-[0_0_30px_rgba(34,211,238,0.10)]">
       <Canvas
         shadows
         dpr={[1, 2]}
@@ -374,8 +399,8 @@ export default function DigitalTwinScene({ robots = [], sensors = [], zones = []
 
         <Suspense fallback={<TwinSceneLoading />}>
           <Farmhouse position={[0, 0, -2]} />
-          <FoxAsset position={[10, 0, 0]} />
-          <HelmetSilo position={[12, 0, 6]} />
+          <TreeAsset position={[10, 0, 0]} />
+          <SiloAsset position={[12, 0, 6]} />
           <SectionLabel name="Estate Control" position={[0, 5.8, -2]} />
           <SolarArray />
           <WaterTower />

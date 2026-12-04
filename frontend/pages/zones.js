@@ -6,6 +6,103 @@ import { useToast } from '../components/ToastContext';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
 
+const EMPTY_ZONE_FORM = {
+  name: '',
+  description: '',
+  location: '',
+  spatial_position: '',
+  dimensions: '',
+  orientation: '',
+  spatial_status: 'inferred',
+  coordinate_system: '',
+  length_unit: 'm',
+};
+
+function zoneFormFromRecord(zone) {
+  return {
+    name: zone.name || '',
+    description: zone.description || '',
+    location: zone.location || '',
+    spatial_position: zone.spatial_position ? JSON.stringify(zone.spatial_position, null, 2) : '',
+    dimensions: zone.dimensions ? JSON.stringify(zone.dimensions, null, 2) : '',
+    orientation: zone.orientation ? JSON.stringify(zone.orientation, null, 2) : '',
+    spatial_status: zone.spatial_status || 'inferred',
+    coordinate_system: zone.coordinate_system || '',
+    length_unit: zone.length_unit || 'm',
+  };
+}
+
+function parseOptionalJsonObject(value, label) {
+  if (!value.trim()) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error(`${label} must be valid JSON.`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${label} must be a JSON object.`);
+  }
+  return parsed;
+}
+
+function serializeZoneForm(form) {
+  return {
+    name: form.name.trim(),
+    description: form.description,
+    location: form.location.trim(),
+    spatial_position: parseOptionalJsonObject(form.spatial_position, 'Zone position'),
+    dimensions: parseOptionalJsonObject(form.dimensions, 'Zone dimensions'),
+    orientation: parseOptionalJsonObject(form.orientation, 'Zone orientation'),
+    spatial_status: form.spatial_status,
+    coordinate_system: form.coordinate_system.trim() || null,
+    length_unit: form.length_unit.trim(),
+  };
+}
+
+function ZoneGeometryFields({ formData, setFormData }) {
+  const setField = (field, value) => setFormData((current) => ({ ...current, [field]: value }));
+  const inputClass = 'w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-2 text-white';
+  return (
+    <>
+      <label className="block text-sm font-semibold text-aegis-muted">
+        Location label
+        <input value={formData.location} onChange={(event) => setField('location', event.target.value)} className={`${inputClass} mt-2`} placeholder="Building, field, or estate location" maxLength={255} />
+      </label>
+      <div className="grid gap-3 md:grid-cols-3">
+        {[
+          ['spatial_position', 'Spatial position JSON (x, y, z)'],
+          ['dimensions', 'Dimensions JSON (width, height, depth)'],
+          ['orientation', 'Orientation JSON (degrees)'],
+        ].map(([field, label]) => (
+          <label key={field} className="block text-sm font-semibold text-aegis-muted">
+            {label}
+            <textarea value={formData[field]} onChange={(event) => setField(field, event.target.value)} rows={4} className={`${inputClass} mt-2 font-mono text-xs`} placeholder={field === 'dimensions' ? '{"width": 10, "height": 3, "depth": 10}' : '{"x": 0, "y": 0, "z": 0}'} />
+          </label>
+        ))}
+      </div>
+      <div className="grid gap-3 md:grid-cols-3">
+        <label className="block text-sm font-semibold text-aegis-muted">
+          Geometry source
+          <select value={formData.spatial_status} onChange={(event) => setField('spatial_status', event.target.value)} className={`${inputClass} mt-2`}>
+            <option value="inferred">Inferred / approximate</option>
+            <option value="surveyed">Surveyed / measured</option>
+          </select>
+        </label>
+        <label className="block text-sm font-semibold text-aegis-muted">
+          Coordinate system
+          <input value={formData.coordinate_system} onChange={(event) => setField('coordinate_system', event.target.value)} className={`${inputClass} mt-2`} placeholder="e.g. estate-local-y-up" />
+        </label>
+        <label className="block text-sm font-semibold text-aegis-muted">
+          Length unit
+          <input value={formData.length_unit} onChange={(event) => setField('length_unit', event.target.value)} className={`${inputClass} mt-2`} required />
+        </label>
+      </div>
+      <p className="text-xs text-slate-500">Surveyed geometry requires a position, positive dimensions, and a coordinate-system name. Values are configuration, not live sensor measurements.</p>
+    </>
+  );
+}
+
 export default function ZonesPage() {
   const router = useRouter();
   const { user, loading, token } = useCurrentUser();
@@ -19,12 +116,13 @@ export default function ZonesPage() {
   const [success, setSuccess] = useState(null);
   const [showForm, setShowForm] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [formData, setFormData] = useState({ name: '', description: '' });
+  const [formData, setFormData] = useState(EMPTY_ZONE_FORM);
   const [editingZoneId, setEditingZoneId] = useState(null);
-  const [editFormData, setEditFormData] = useState({ name: '', description: '' });
+  const [editFormData, setEditFormData] = useState(EMPTY_ZONE_FORM);
   const [confirmDeleteZoneId, setConfirmDeleteZoneId] = useState(null);
   const [confirmDeleteZoneName, setConfirmDeleteZoneName] = useState('');
-  const canManageZones = ['admin', 'superadmin'].includes(String(user?.role || '').toLowerCase());
+  const canManageZones = user?.permissions?.includes('zones.manage')
+    || ['admin', 'superadmin', 'operator'].includes(String(user?.role || '').toLowerCase());
 
   const fetchZones = useCallback(async () => {
     if (!token) {
@@ -92,7 +190,7 @@ export default function ZonesPage() {
       const resp = await fetch(`${API_URL}/api/v1/zones`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...formData, name: formData.name.trim(), tenant_id: user?.tenant_id }),
+        body: JSON.stringify({ ...serializeZoneForm(formData), tenant_id: user?.tenant_id }),
       });
 
       if (!resp.ok) {
@@ -101,7 +199,7 @@ export default function ZonesPage() {
       }
 
       const createdZone = await resp.json();
-      setFormData({ name: '', description: '' });
+      setFormData(EMPTY_ZONE_FORM);
       setShowForm(false);
       addToast(`Zone "${createdZone.name || formData.name}" created successfully!`, 'success');
       setSuccess(`Zone "${createdZone.name || formData.name}" created successfully!`);
@@ -115,19 +213,24 @@ export default function ZonesPage() {
     }
   }
 
-  async function handleEditClick(zone) {
+  function handleEditClick(zone) {
     setEditingZoneId(zone.id);
-    setEditFormData({ name: zone.name || '', description: zone.description || '' });
+    setEditFormData(zoneFormFromRecord(zone));
   }
 
   async function handleUpdateZone(zoneId) {
-    if (!editFormData.name.trim()) return setFormError('Zone name is required');
     try {
       setIsSubmitting(true);
+      setFormError(null);
+      const currentZone = zones.find((zone) => String(zone.id) === String(zoneId));
+      const payload = serializeZoneForm(editFormData);
       const resp = await fetch(`${API_URL}/api/v1/zones/${zoneId}`, {
         method: 'PUT',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(editFormData),
+        body: JSON.stringify({
+          ...payload,
+          ...(currentZone?.updated_at ? { expected_updated_at: currentZone.updated_at } : {}),
+        }),
       });
 
       if (!resp.ok) {
@@ -224,6 +327,7 @@ export default function ZonesPage() {
               <label className="block text-sm text-aegis-muted font-semibold mb-2">Description</label>
               <textarea value={formData.description} onChange={(e) => setFormData({ ...formData, description: e.target.value })} placeholder="Describe the zone's purpose and location..." rows="4" className="w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-3 text-white focus:border-aegis-primary outline-none" />
             </div>
+            <ZoneGeometryFields formData={formData} setFormData={setFormData} />
             <div className="flex flex-wrap gap-3">
               <button type="submit" disabled={isSubmitting} className="rounded-2xl bg-aegis-primary px-6 py-3 text-white font-semibold hover:bg-sky-400 transition-all">
                 {isSubmitting ? 'Creating...' : 'Create Zone'}
@@ -261,14 +365,16 @@ export default function ZonesPage() {
               </div>
 
               {editingZoneId === zone.id ? (
-                <div className="space-y-3 mb-4">
-                  <input value={editFormData.name} onChange={(e) => setEditFormData({ ...editFormData, name: e.target.value })} className="w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-2 text-white" />
-                  <textarea value={editFormData.description} onChange={(e) => setEditFormData({ ...editFormData, description: e.target.value })} rows={3} className="w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-2 text-white" />
+                <form onSubmit={(event) => { event.preventDefault(); handleUpdateZone(zone.id); }} className="mb-4 space-y-3">
+                  <label className="block text-sm text-aegis-muted">Zone name<input required maxLength={100} value={editFormData.name} onChange={(event) => setEditFormData({ ...editFormData, name: event.target.value })} className="mt-1 w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-2 text-white" /></label>
+                  <label className="block text-sm text-aegis-muted">Description<textarea value={editFormData.description} onChange={(event) => setEditFormData({ ...editFormData, description: event.target.value })} rows={3} className="mt-1 w-full rounded-2xl border border-slate-700 bg-[#0f172a] px-4 py-2 text-white" /></label>
+                  <ZoneGeometryFields formData={editFormData} setFormData={setEditFormData} />
+                  {formError && <p role="alert" className="text-sm text-red-300">{formError}</p>}
                   <div className="flex gap-3">
-                    <button onClick={() => handleUpdateZone(zone.id)} disabled={isSubmitting} className="rounded-2xl bg-aegis-primary px-4 py-2 text-white">Save</button>
-                    <button onClick={() => { setEditingZoneId(null); setFormError(null); }} className="rounded-2xl border border-slate-700 px-4 py-2 text-aegis-muted">Cancel</button>
+                    <button type="submit" disabled={isSubmitting} className="rounded-2xl bg-aegis-primary px-4 py-2 text-white">Save full zone configuration</button>
+                    <button type="button" onClick={() => { setEditingZoneId(null); setFormError(null); }} className="rounded-2xl border border-slate-700 px-4 py-2 text-aegis-muted">Cancel</button>
                   </div>
-                </div>
+                </form>
               ) : (
                 <div className="grid gap-2 text-xs text-slate-500">
                   <p>Location: <span className="text-slate-300">{zone.location || 'Not specified'}</span></p>

@@ -1,8 +1,10 @@
 langchain==0.0.335
 crewai==0.1.0
 openai==0.28.1
-python-dotenv==1.0.0
-grpcio-tools==1.48.2
+python-dotenv==1.2.4
+grpcio==1.80.0
+grpcio-tools==1.80.0
+protobuf==6.33.6
 torch>=2.0.0
 librosa>=0.10.0
 numpy>=1.21.0

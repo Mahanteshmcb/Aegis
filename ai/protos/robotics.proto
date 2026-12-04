@@ -67,6 +67,11 @@ message RobotIdentity {
   string firmware_version = 3;            // Current firmware version
   int32 model_year = 4;                   // Manufacturing year
   map<string, string> capabilities = 5;   // Key capabilities (e.g., "max_payload_kg": "50")
+  uint32 schema_version = 6;
+  uint64 tenant_id = 7;
+  uint64 zone_id = 8;
+  string correlation_id = 9;
+  string trace_id = 10;
 }
 
 /**
@@ -81,6 +86,11 @@ message RobotHealth {
   repeated string errors = 6;             // Active errors
   int64 uptime_seconds = 7;               // Time since last reboot
   int64 last_heartbeat_timestamp_ms = 8;  // Timestamp of last communication
+  uint32 schema_version = 9;
+  uint64 tenant_id = 10;
+  string correlation_id = 11;
+  string trace_id = 12;
+  string robot_id = 13;
 }
 
 // ============================================================================
@@ -116,6 +126,12 @@ message NavigationCommand {
   NavigationTarget target = 2;            // Navigation target and path
   int32 timeout_seconds = 3;              // Command timeout
   string zone_id = 4;                     // Restricted zone for operations
+  string robot_id = 5;                    // Canonical target robot identity
+  uint32 schema_version = 6;
+  uint64 tenant_id = 7;
+  string idempotency_key = 8;
+  string correlation_id = 9;
+  string trace_id = 10;
 }
 
 /**
@@ -127,6 +143,10 @@ message NavigationStatus {
   float distance_to_target_m = 3;         // Distance to destination (meters)
   float heading_degrees = 4;              // Heading angle (0-360)
   float speed_mps = 5;                    // Current speed (meters/second)
+  uint32 schema_version = 6;
+  uint64 tenant_id = 7;
+  string correlation_id = 8;
+  string trace_id = 9;
 }
 
 // ============================================================================
@@ -186,6 +206,12 @@ message RoboticTask {
   
   int32 timeout_seconds = 8;              // Task timeout
   map<string, string> metadata = 9;       // Additional metadata (e.g., "batch_id": "BATCH-2026-05")
+  uint32 schema_version = 10;
+  uint64 tenant_id = 11;
+  uint64 zone_id = 12;
+  string correlation_id = 13;
+  string trace_id = 14;
+  string idempotency_key = 15;
 }
 
 /**
@@ -198,6 +224,10 @@ message TaskResult {
   int32 completion_percent = 4;           // Percentage complete (0-100)
   int64 execution_time_ms = 5;            // Time taken to execute (milliseconds)
   map<string, string> metrics = 6;        // Operation metrics (e.g., "harvest_weight_kg": "12.5")
+  uint32 schema_version = 7;
+  uint64 tenant_id = 8;
+  string correlation_id = 9;
+  string trace_id = 10;
 }
 
 // ============================================================================
@@ -225,6 +255,11 @@ message SensorData {
   EnvironmentalReading environment = 3;   // Environmental readings
   repeated string observations = 4;       // Free-form observations from robot
   int64 timestamp_ms = 5;                 // Data collection timestamp
+  uint32 schema_version = 6;
+  uint64 tenant_id = 7;
+  uint64 zone_id = 8;
+  string correlation_id = 9;
+  string trace_id = 10;
 }
 
 // ============================================================================
@@ -346,7 +381,14 @@ service RoboticFleetService {
   /**
    * ListActiveRobots: Get list of currently active robotic units with status
    */
-  rpc ListActiveRobots(google.protobuf.Empty) returns (stream RobotHealth);
+  rpc ListActiveRobots(RobotListRequest) returns (stream RobotHealth);
+}
+
+message RobotListRequest {
+  uint32 schema_version = 1;
+  uint64 tenant_id = 2;
+  string correlation_id = 3;
+  string trace_id = 4;
 }
 
 // ============================================================================

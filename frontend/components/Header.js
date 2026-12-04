@@ -6,7 +6,11 @@ import { getSystemHealthStatus } from '../utils/api';
 import useCurrentUser from '../hooks/useCurrentUser';
 
 export default function Header() {
-  const [sysStatus, setSysStatus] = useState({ status: 'HEALTHY', threat_count: 0 });
+  const [sysStatus, setSysStatus] = useState({
+    status: 'HEALTHY',
+    threat_count: 0,
+    execution_mode: 'simulation_only',
+  });
   const [isLoggedIn, setIsLoggedIn] = useState(false);
   const { user } = useCurrentUser();
   const router = useRouter();
@@ -27,7 +31,7 @@ export default function Header() {
   useEffect(() => {
     const token = getAuthToken();
     setIsLoggedIn(Boolean(token));
-  }, [router.pathname]);
+  }, [router.pathname, user]);
 
   useEffect(() => {
     const checkStatus = async () => {
@@ -83,6 +87,19 @@ export default function Header() {
       </div>
 
       <div className="aegis-header-status flex items-center space-x-6 shrink-0">
+        <span
+          className={`rounded-full border px-2 py-1 text-[10px] font-semibold uppercase tracking-wider ${
+            sysStatus.execution_mode === 'hardware_enabled'
+              ? 'border-amber-500/40 text-amber-300'
+              : 'border-aegis-primary/30 text-aegis-primary'
+          }`}
+          role="status"
+          aria-label={`Execution mode: ${sysStatus.execution_mode.replace(/_/g, ' ')}`}
+        >
+          {sysStatus.execution_mode === 'hardware_enabled'
+            ? 'Hardware enabled'
+            : 'Simulation only'}
+        </span>
         {/* Dynamic Status Indicator */}
         <div className="flex items-center space-x-2">
           <div className={`w-2 h-2 rounded-full shadow-[0_0_8px] ${

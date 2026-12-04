@@ -2,7 +2,12 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertCircle, Plus, RefreshCw, Trash2, TrendingUp, Zap } from 'lucide-react';
 import useCurrentUser from '../hooks/useCurrentUser';
 import {
+  createCompostingProcess,
+  createHazardousWasteStorage,
+  createRecyclingProcess,
   createWasteContainer,
+  deleteHazardousWasteStorage,
+  deleteWasteContainer,
   getCompostingProcesses,
   getHazardousWasteStorage,
   getRecyclingProcesses,
@@ -11,8 +16,96 @@ import {
   getWasteProcessingLogs,
   getWasteSortingLogs,
   recordWasteSorting,
+  updateHazardousWasteStorage,
+  updateCompostingProcess,
+  updateRecyclingProcess,
+  updateWasteContainer,
   advanceWasteSimulation,
 } from '../utils/api';
+
+const WASTE_RESOURCE_CONFIG = {
+  container: {
+    title: 'Waste container',
+    fields: [
+      { key: 'container_name', label: 'Name', type: 'text', required: true },
+      { key: 'waste_type', label: 'Waste type', type: 'select', options: ['organic', 'recyclable', 'hazardous', 'inert'] },
+      { key: 'capacity_kg', label: 'Capacity (kg)', type: 'number', required: true },
+      { key: 'current_load_kg', label: 'Current load (kg)', type: 'number' },
+      { key: 'location', label: 'Location', type: 'text' },
+      { key: 'active', label: 'Active', type: 'checkbox' },
+      { key: 'emptying_frequency_days', label: 'Emptying frequency (days)', type: 'number' },
+    ],
+    defaults: { container_name: '', waste_type: 'organic', capacity_kg: '', current_load_kg: 0, location: '', active: true, emptying_frequency_days: 7 },
+    create: createWasteContainer,
+    update: updateWasteContainer,
+    remove: deleteWasteContainer,
+  },
+  hazardous: {
+    title: 'Hazardous waste record',
+    fields: [
+      { key: 'container_id', label: 'Container ID', type: 'text', required: true },
+      { key: 'chemical_name', label: 'Material name', type: 'text', required: true },
+      { key: 'chemical_type', label: 'Material type', type: 'select', options: ['pesticide', 'heavy_metal', 'solvent', 'radioactive', 'biological'] },
+      { key: 'cas_number', label: 'CAS number', type: 'text' },
+      { key: 'hazard_classification', label: 'Hazard classification', type: 'text' },
+      { key: 'quantity_liters', label: 'Quantity (L)', type: 'number', required: true },
+      { key: 'concentration_percent', label: 'Concentration (%)', type: 'number' },
+      { key: 'physical_state', label: 'Physical state', type: 'select', options: ['liquid', 'solid', 'gas', 'powder'] },
+      { key: 'storage_location', label: 'Storage location', type: 'text', required: true },
+      { key: 'storage_temperature_min', label: 'Minimum temperature (°C)', type: 'number' },
+      { key: 'storage_temperature_max', label: 'Maximum temperature (°C)', type: 'number' },
+      { key: 'container_condition', label: 'Container condition', type: 'select', options: ['good', 'fair', 'compromised'] },
+      { key: 'is_sealed', label: 'Sealed', type: 'checkbox' },
+      { key: 'leak_detection_sensor', label: 'Leak sensor present', type: 'checkbox' },
+      { key: 'ventilation_required', label: 'Ventilation required', type: 'checkbox' },
+      { key: 'inspection_interval_days', label: 'Inspection interval (days)', type: 'number' },
+      { key: 'disposal_facility', label: 'Disposal facility', type: 'text' },
+      { key: 'safety_data_sheet_available', label: 'Safety data sheet available', type: 'checkbox' },
+    ],
+    defaults: { container_id: '', chemical_name: '', chemical_type: 'pesticide', cas_number: '', hazard_classification: '', quantity_liters: '', concentration_percent: '', physical_state: 'liquid', storage_location: '', storage_temperature_min: '', storage_temperature_max: '', container_condition: 'good', is_sealed: true, leak_detection_sensor: false, ventilation_required: false, inspection_interval_days: 30, disposal_facility: '', safety_data_sheet_available: true },
+    create: createHazardousWasteStorage,
+    update: updateHazardousWasteStorage,
+    remove: deleteHazardousWasteStorage,
+  },
+  composting: {
+    title: 'Composting batch',
+    fields: [
+      { key: 'process_name', label: 'Process name', type: 'text', required: true },
+      { key: 'pile_id', label: 'Pile ID', type: 'text', required: true },
+      { key: 'organic_input_kg', label: 'Organic input (kg)', type: 'number', required: true, createOnly: true },
+      { key: 'current_weight_kg', label: 'Current weight (kg)', type: 'number' },
+      { key: 'status', label: 'Status', type: 'select', options: ['preparing', 'active', 'curing', 'completed'] },
+      { key: 'moisture_percent', label: 'Moisture (%)', type: 'number' },
+      { key: 'temperature_celsius', label: 'Temperature (°C)', type: 'number' },
+      { key: 'carbon_nitrogen_ratio', label: 'Carbon / nitrogen ratio', type: 'number' },
+      { key: 'stage', label: 'Stage', type: 'select', options: ['preparing', 'mesophilic', 'thermophilic', 'maturation', 'curing'] },
+      { key: 'pathogen_tested', label: 'Pathogen test completed', type: 'checkbox' },
+      { key: 'pathogen_safe', label: 'Pathogen test passed', type: 'checkbox' },
+    ],
+    defaults: { process_name: '', pile_id: '', organic_input_kg: '', current_weight_kg: '', status: 'preparing', moisture_percent: '', temperature_celsius: '', carbon_nitrogen_ratio: '', stage: 'preparing', pathogen_tested: false, pathogen_safe: false },
+    create: createCompostingProcess,
+    update: updateCompostingProcess,
+  },
+  recycling: {
+    title: 'Recycling batch',
+    fields: [
+      { key: 'process_name', label: 'Process name', type: 'text', required: true },
+      { key: 'material_type', label: 'Material', type: 'select', options: ['plastic', 'metal', 'glass', 'paper', 'electronics'] },
+      { key: 'input_weight_kg', label: 'Input weight (kg)', type: 'number', required: true, createOnly: true },
+      { key: 'current_weight_kg', label: 'Current weight (kg)', type: 'number' },
+      { key: 'status', label: 'Status', type: 'select', options: ['pending', 'sorting', 'processing', 'completed'] },
+      { key: 'recovery_rate_percent', label: 'Recovery rate (%)', type: 'number' },
+      { key: 'output_material_type', label: 'Output material', type: 'text' },
+      { key: 'destination_facility', label: 'Destination facility', type: 'text' },
+      { key: 'processing_method', label: 'Processing method', type: 'select', options: ['mechanical', 'chemical', 'thermal'] },
+      { key: 'cost_per_kg', label: 'Cost per kg', type: 'number' },
+      { key: 'environmental_impact_score', label: 'Environmental impact score', type: 'number' },
+    ],
+    defaults: { process_name: '', material_type: 'plastic', input_weight_kg: '', current_weight_kg: '', status: 'pending', recovery_rate_percent: 0, output_material_type: '', destination_facility: '', processing_method: 'mechanical', cost_per_kg: '', environmental_impact_score: '' },
+    create: createRecyclingProcess,
+    update: updateRecyclingProcess,
+  },
+};
 
 export default function WasteDashboard() {
   const { loading: authLoading, token } = useCurrentUser();
@@ -28,6 +121,8 @@ export default function WasteDashboard() {
   const [simulating, setSimulating] = useState(false);
   const [showContainerForm, setShowContainerForm] = useState(false);
   const [showSortingForm, setShowSortingForm] = useState(false);
+  const [resourceEditor, setResourceEditor] = useState(null);
+  const [resourceDraft, setResourceDraft] = useState({});
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
   const [containerForm, setContainerForm] = useState({ container_name: '', waste_type: 'organic', capacity_kg: '', location: '' });
@@ -85,6 +180,77 @@ export default function WasteDashboard() {
       await fetchWasteData();
     } catch (submitError) {
       setError(submitError.message || 'Unable to register container.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const openResourceEditor = (type, record = null) => {
+    setResourceEditor({ type, id: record?.id || null });
+    setResourceDraft({ ...WASTE_RESOURCE_CONFIG[type].defaults, ...(record || {}) });
+    setError('');
+  };
+
+  const saveResource = async (event) => {
+    event.preventDefault();
+    const config = WASTE_RESOURCE_CONFIG[resourceEditor.type];
+    const payload = {};
+    for (const field of config.fields) {
+      if (resourceEditor.id && field.createOnly) continue;
+      const value = resourceDraft[field.key];
+      if (field.type === 'checkbox') {
+        payload[field.key] = Boolean(value);
+      } else if (field.type === 'number') {
+        if (value === '' || value === null || value === undefined) {
+          if (field.required) {
+            setError(`${field.label} is required.`);
+            return;
+          }
+          payload[field.key] = null;
+        } else {
+          const number = Number(value);
+          if (!Number.isFinite(number)) {
+            setError(`${field.label} must be a valid number.`);
+            return;
+          }
+          payload[field.key] = number;
+        }
+      } else {
+        const text = String(value || '').trim();
+        if (field.required && !text) {
+          setError(`${field.label} is required.`);
+          return;
+        }
+        payload[field.key] = text || (field.required ? '' : null);
+      }
+    }
+    setSubmitting(true);
+    setError('');
+    try {
+      if (resourceEditor.id) await config.update(token, resourceEditor.id, payload);
+      else await config.create(token, payload);
+      setResourceEditor(null);
+      setSuccess(`${config.title} ${resourceEditor.id ? 'updated' : 'created'}.`);
+      await fetchWasteData();
+    } catch (saveError) {
+      setError(saveError.message || `Unable to save ${config.title.toLowerCase()}.`);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const removeResource = async (type, record) => {
+    const config = WASTE_RESOURCE_CONFIG[type];
+    const name = record.container_name || record.chemical_name;
+    if (!window.confirm(`Delete "${name}"?`)) return;
+    setSubmitting(true);
+    setError('');
+    try {
+      await config.remove(token, record.id);
+      setSuccess(`${config.title} deleted.`);
+      await fetchWasteData();
+    } catch (deleteError) {
+      setError(deleteError.message || `Unable to delete ${config.title.toLowerCase()}.`);
     } finally {
       setSubmitting(false);
     }
@@ -253,6 +419,10 @@ export default function WasteDashboard() {
                   <div><span className="text-slate-400">Location</span><p className="text-white font-semibold">{container.location || 'Not specified'}</p></div>
                   <div><span className="text-slate-400">Last emptied</span><p className="text-white font-semibold">{container.last_emptied ? new Date(container.last_emptied).toLocaleDateString() : 'Not recorded'}</p></div>
                 </div>
+                <div className="flex gap-2 border-t border-slate-600 pt-3">
+                  <button type="button" onClick={() => openResourceEditor('container', container)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit full record</button>
+                  <button type="button" onClick={() => removeResource('container', container)} disabled={submitting} className="min-h-10 rounded border border-red-900 px-3 py-2 text-xs text-red-200 disabled:opacity-50">Delete</button>
+                </div>
               </div>
             </div>
           ))}
@@ -308,24 +478,24 @@ export default function WasteDashboard() {
 
       <div className="grid gap-6 xl:grid-cols-2">
         <section className="rounded-lg border border-slate-700 bg-slate-800/50 p-6">
-          <h2 className="mb-4 text-xl font-bold text-white">Composting batches</h2>
+          <div className="mb-4 flex items-center justify-between gap-2"><h2 className="text-xl font-bold text-white">Composting batches</h2><button type="button" onClick={() => openResourceEditor('composting')} className="min-h-10 rounded bg-cyan-700 px-3 py-2 text-sm text-white">Add batch</button></div>
           {compostingProcesses.length === 0 ? <p className="text-sm text-slate-400">No compost batches registered.</p> : <div className="space-y-3">{compostingProcesses.map((process) => <article key={process.id} className="rounded border border-slate-700 bg-slate-900/60 p-3">
-            <div className="flex justify-between gap-3"><h3 className="font-semibold text-white">{process.process_name}</h3><span className="text-xs capitalize text-cyan-300">{process.status} · {process.stage || 'stage unavailable'}</span></div>
+            <div className="flex justify-between gap-3"><div><h3 className="font-semibold text-white">{process.process_name}</h3><span className="text-xs capitalize text-cyan-300">{process.status} · {process.stage || 'stage unavailable'}</span></div><button type="button" onClick={() => openResourceEditor('composting', process)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit process</button></div>
             <p className="mt-2 text-xs text-slate-400">Input {process.organic_input_kg} kg · remaining {process.current_weight_kg} kg · output {process.compost_output_kg} kg · {process.temperature_celsius ?? '—'}°C · moisture {process.moisture_percent ?? '—'}%</p>
           </article>)}</div>}
         </section>
         <section className="rounded-lg border border-slate-700 bg-slate-800/50 p-6">
-          <h2 className="mb-4 text-xl font-bold text-white">Recycling batches</h2>
+          <div className="mb-4 flex items-center justify-between gap-2"><h2 className="text-xl font-bold text-white">Recycling batches</h2><button type="button" onClick={() => openResourceEditor('recycling')} className="min-h-10 rounded bg-cyan-700 px-3 py-2 text-sm text-white">Add batch</button></div>
           {recyclingProcesses.length === 0 ? <p className="text-sm text-slate-400">No recycling batches registered.</p> : <div className="space-y-3">{recyclingProcesses.map((process) => <article key={process.id} className="rounded border border-slate-700 bg-slate-900/60 p-3">
-            <div className="flex justify-between gap-3"><h3 className="font-semibold text-white">{process.process_name}</h3><span className="text-xs capitalize text-green-300">{process.status}</span></div>
+            <div className="flex justify-between gap-3"><div><h3 className="font-semibold text-white">{process.process_name}</h3><span className="text-xs capitalize text-green-300">{process.status}</span></div><button type="button" onClick={() => openResourceEditor('recycling', process)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit process</button></div>
             <p className="mt-2 text-xs text-slate-400">{process.material_type} · input {process.input_weight_kg} kg · output {process.output_weight_kg} kg · recovery {Number(process.recovery_rate_percent || 0).toFixed(1)}%</p>
           </article>)}</div>}
         </section>
       </div>
 
       <section className="rounded-lg border border-slate-700 bg-slate-800/50 p-6">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2"><h2 className="text-xl font-bold text-white">Hazardous waste register</h2><span className="text-sm text-slate-400">{hazardousStorage.length} actual records</span></div>
-        {hazardousStorage.length === 0 ? <p className="text-sm text-slate-400">No hazardous materials are registered. Demo mode does not invent chemical inventory or safety readings.</p> : <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b border-slate-700 text-slate-400"><th className="p-2">Material</th><th className="p-2">Classification</th><th className="p-2">Quantity</th><th className="p-2">Condition</th><th className="p-2">Location</th></tr></thead><tbody>{hazardousStorage.map((item) => <tr key={item.id} className="border-b border-slate-800 text-slate-200"><td className="p-2">{item.chemical_name}</td><td className="p-2">{item.hazard_classification || item.chemical_type}</td><td className="p-2">{item.quantity_liters} L</td><td className="p-2">{item.container_condition} · {item.is_sealed ? 'sealed' : 'unsealed'}</td><td className="p-2">{item.storage_location}</td></tr>)}</tbody></table></div>}
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-xl font-bold text-white">Hazardous waste register</h2><span className="text-sm text-slate-400">{hazardousStorage.length} manually registered records</span></div><button type="button" onClick={() => openResourceEditor('hazardous')} className="min-h-10 rounded bg-cyan-700 px-3 py-2 text-sm text-white">Add record</button></div>
+        {hazardousStorage.length === 0 ? <p className="text-sm text-slate-400">No hazardous materials are registered. Demo mode does not invent chemical inventory or safety readings.</p> : <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b border-slate-700 text-slate-400"><th className="p-2">Material</th><th className="p-2">Classification</th><th className="p-2">Quantity</th><th className="p-2">Condition</th><th className="p-2">Location</th><th className="p-2">Actions</th></tr></thead><tbody>{hazardousStorage.map((item) => <tr key={item.id} className="border-b border-slate-800 text-slate-200"><td className="p-2">{item.chemical_name}</td><td className="p-2">{item.hazard_classification || item.chemical_type}</td><td className="p-2">{item.quantity_liters} L</td><td className="p-2">{item.container_condition} · {item.is_sealed ? 'sealed' : 'unsealed'}</td><td className="p-2">{item.storage_location}</td><td className="p-2"><div className="flex gap-2"><button type="button" onClick={() => openResourceEditor('hazardous', item)} className="min-h-10 rounded border border-cyan-800 px-3 py-2 text-xs text-cyan-100">Edit</button><button type="button" onClick={() => removeResource('hazardous', item)} disabled={submitting} className="min-h-10 rounded border border-red-900 px-3 py-2 text-xs text-red-200 disabled:opacity-50">Delete</button></div></td></tr>)}</tbody></table></div>}
       </section>
 
       <section className="rounded-lg border border-slate-700 bg-slate-800/50 p-6">
@@ -337,6 +507,33 @@ export default function WasteDashboard() {
         <h2 className="mb-4 text-xl font-bold text-white">Recent Sorting Activity</h2>
         {sortingLogs.length === 0 ? <p className="text-sm text-slate-400">No sorting events recorded.</p> : <div className="overflow-x-auto"><table className="w-full text-left text-sm"><thead><tr className="border-b border-slate-700 text-slate-400"><th className="p-2">Waste</th><th className="p-2">Weight</th><th className="p-2">Method</th><th className="p-2">Quality</th><th className="p-2">Time</th></tr></thead><tbody>{sortingLogs.slice(0, 8).map((log) => <tr key={log.id} className="border-b border-slate-800 text-slate-200"><td className="p-2 capitalize">{log.waste_type}</td><td className="p-2">{log.weight_kg} kg</td><td className="p-2 capitalize">{log.sorting_method}</td><td className="p-2">{log.contamination_detected ? 'Contamination detected' : `${log.quality_score ?? '—'}%`}</td><td className="p-2">{new Date(log.processed_at).toLocaleString()}</td></tr>)}</tbody></table></div>}
       </section>
+      {resourceEditor && <div className="fixed inset-0 z-100 flex items-center justify-center bg-black/70 p-4" role="presentation">
+        <form onSubmit={saveResource} role="dialog" aria-modal="true" aria-label={`${resourceEditor.id ? 'Edit' : 'Add'} ${WASTE_RESOURCE_CONFIG[resourceEditor.type].title.toLowerCase()}`} className="max-h-[90vh] w-full max-w-3xl overflow-y-auto rounded-xl border border-slate-700 bg-slate-900 p-6 shadow-2xl">
+          <div className="mb-5 flex items-start justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-bold text-white">{resourceEditor.id ? 'Edit' : 'Add'} {WASTE_RESOURCE_CONFIG[resourceEditor.type].title}</h2>
+              <p className="mt-1 text-xs text-slate-400">These are manually maintained records. Operational logs remain append-only for auditability.</p>
+            </div>
+            <button type="button" onClick={() => setResourceEditor(null)} className="min-h-10 rounded border border-slate-700 px-3 text-sm text-slate-300">Close</button>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {WASTE_RESOURCE_CONFIG[resourceEditor.type].fields.map((field) => <label key={field.key} className="text-sm text-slate-300">
+              {field.label}
+              {field.type === 'checkbox'
+                ? <input type="checkbox" checked={Boolean(resourceDraft[field.key])} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.checked }))} className="ml-3 h-4 w-4 accent-cyan-600" />
+                : field.type === 'select'
+                  ? <select required={field.required} value={resourceDraft[field.key] ?? ''} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.value }))} className="mt-1 block min-h-11 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-white">
+                    {field.options.map((option) => <option key={option} value={option}>{option.replaceAll('_', ' ')}</option>)}
+                  </select>
+                  : <input required={field.required} type={field.type} min={field.type === 'number' ? 0 : undefined} step={field.type === 'number' ? 'any' : undefined} value={resourceDraft[field.key] ?? ''} onChange={(event) => setResourceDraft((previous) => ({ ...previous, [field.key]: event.target.value }))} className="mt-1 block min-h-11 w-full rounded border border-slate-700 bg-slate-950 px-3 py-2 text-white" />}
+            </label>)}
+          </div>
+          <div className="mt-6 flex justify-end gap-3">
+            <button type="button" onClick={() => setResourceEditor(null)} disabled={submitting} className="min-h-11 rounded border border-slate-700 px-4 py-2 text-sm text-slate-200">Cancel</button>
+            <button type="submit" disabled={submitting} className="min-h-11 rounded bg-cyan-700 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{submitting ? 'Saving…' : 'Save changes'}</button>
+          </div>
+        </form>
+      </div>}
     </div>
   );
 }

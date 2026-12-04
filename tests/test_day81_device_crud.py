@@ -1,7 +1,9 @@
+import asyncio
 from contextlib import nullcontext
+from datetime import datetime, timedelta, timezone
 
 import pytest
-from fastapi import HTTPException
+from fastapi import BackgroundTasks, HTTPException
 
 from backend.models.digital_twin import DigitalTwinDevice
 from backend.routers import digital_twin
@@ -40,6 +42,7 @@ def test_day81_device_crud_is_tenant_scoped(db, monkeypatch):
     assert created["orientation"] == {"x": 0.0, "y": 90.0, "z": 0.0}
     assert created["spatial_status"] == "surveyed"
 
+    background_tasks = BackgroundTasks()
     updated = digital_twin.update_device(
         created["id"],
         digital_twin.DeviceUpdate(
@@ -50,12 +53,15 @@ def test_day81_device_crud_is_tenant_scoped(db, monkeypatch):
             orientation={"x": 0, "y": 180, "z": 0},
         ),
         owner,
+        background_tasks,
     )
     assert updated["name"] == "Updated moisture probe"
     assert updated["status"] == "maintenance"
     assert updated["position"] == {"x": 8, "y": 1, "z": -2}
     assert updated["position_configured"] is True
     assert updated["orientation"] == {"x": 0, "y": 180, "z": 0}
+    assert len(background_tasks.tasks) == 1
+    assert background_tasks.tasks[0].args[0] == "digital_twin:device_update"
 
     with pytest.raises(HTTPException) as stale_error:
         digital_twin.update_device(
@@ -85,6 +91,20 @@ def test_device_spatial_vectors_reject_non_finite_and_incomplete_values():
         digital_twin.DeviceUpdate(orientation={"x": 0, "y": 0})
 
 
+def test_device_adapter_status_does_not_claim_hardware_without_registered_transport(monkeypatch):
+    monkeypatch.setattr(digital_twin.settings, "physical_control_enabled", True)
+    monkeypatch.setattr(digital_twin.adapter_registry, "available_adapter_types", lambda: ["simulation"])
+
+    simulation_status = digital_twin.list_device_adapters(User(tenant_id=1))
+    assert simulation_status["execution_mode"] == "simulation_only"
+    assert simulation_status["available_adapters"] == ["simulation"]
+
+    monkeypatch.setattr(digital_twin.adapter_registry, "available_adapter_types", lambda: ["serial", "simulation"])
+    hardware_status = digital_twin.list_device_adapters(User(tenant_id=1))
+    assert hardware_status["execution_mode"] == "hardware_enabled"
+    assert hardware_status["available_adapters"] == ["serial", "simulation"]
+
+
 def test_origin_is_preserved_as_an_explicit_device_position(db, monkeypatch):
     monkeypatch.setattr(digital_twin, "SessionLocal", lambda: nullcontext(db))
     created = digital_twin.create_device(
@@ -105,6 +125,117 @@ def test_origin_is_preserved_as_an_explicit_device_position(db, monkeypatch):
     )
     assert updated["position"] == {"x": 0, "y": 0, "z": 0}
     assert updated["position_configured"] is True
+
+
+def test_admin_can_clear_position_configuration_when_reassigning_location(db, monkeypatch):
+    device = DigitalTwinDevice(
+        tenant_id=1,
+        device_id="relocated-device",
+        name="Relocated device",
+        kind="sensor",
+        device_type="temperature",
+        position={"x": 20, "y": 1, "z": 30},
+        position_configured=True,
+        state={
+            "simulation": {"model": "robot_point_kinematics_demo"},
+            "simulation_origin_position": {"x": 0, "y": 0, "z": 0},
+        },
+    )
+    db.add(device)
+    db.commit()
+    monkeypatch.setattr(digital_twin, "SessionLocal", lambda: nullcontext(db))
+
+    updated = digital_twin.update_device(
+        device.id,
+        digital_twin.DeviceUpdate(position_configured=False),
+        User(tenant_id=1),
+    )
+
+    assert updated["position_configured"] is False
+    assert updated["position"] == {"x": 20, "y": 1, "z": 30}
+    assert "simulation_origin_position" not in updated["state"]
+
+
+def test_robot_heartbeat_persists_position_and_emits_realtime_ack(db, monkeypatch):
+    robot = DigitalTwinDevice(
+        tenant_id=1,
+        device_id="heartbeat-rover",
+        name="Heartbeat rover",
+        kind="robot",
+        device_type="rover",
+        position={"x": 0, "y": 0, "z": 0},
+        position_configured=False,
+        state={"command": "stop"},
+    )
+    db.add(robot)
+    db.commit()
+    monkeypatch.setattr(digital_twin, "SessionLocal", lambda: nullcontext(db))
+    emitted = []
+
+    async def capture_event(event, payload, tenant_id):
+        emitted.append((event, payload, tenant_id))
+
+    monkeypatch.setattr(digital_twin.realtime, "emit_tenant_event", capture_event)
+    result = asyncio.run(digital_twin.robot_heartbeat(
+        robot.id,
+        digital_twin.RobotHeartbeat(
+            status="online",
+            activity="moving",
+            battery_percent=83.5,
+            position={"x": 18, "y": 0.8, "z": -11},
+        ),
+        User(tenant_id=1),
+    ))
+
+    assert result["acknowledged"] is True
+    assert result["device"]["position_configured"] is True
+    assert result["device"]["position"] == {"x": 18, "y": 0.8, "z": -11}
+    assert result["device"]["state"]["command"] == "stop"
+    assert result["device"]["state"]["activity"] == "moving"
+    assert result["device"]["acknowledgment"]["status"] == "received"
+    assert emitted[0][0] == "digital_twin:device_update"
+    assert emitted[0][2] == 1
+
+
+def test_robot_heartbeat_rejects_stale_reports_and_non_robot_devices(db, monkeypatch):
+    now = datetime.now(timezone.utc)
+    robot = DigitalTwinDevice(
+        tenant_id=1,
+        device_id="stale-heartbeat-rover",
+        name="Stale heartbeat rover",
+        kind="robot",
+        device_type="rover",
+    )
+    sensor = DigitalTwinDevice(
+        tenant_id=1,
+        device_id="sensor-heartbeat",
+        name="Sensor heartbeat",
+        kind="sensor",
+        device_type="temperature",
+    )
+    db.add_all([robot, sensor])
+    db.commit()
+    monkeypatch.setattr(digital_twin, "SessionLocal", lambda: nullcontext(db))
+    request = digital_twin.RobotHeartbeat(
+        status="online",
+        position={"x": 1, "y": 0, "z": 2},
+        observed_at=now - timedelta(minutes=1),
+    )
+
+    with pytest.raises(HTTPException) as stale:
+        asyncio.run(digital_twin.robot_heartbeat(robot.id, request, User(tenant_id=1)))
+    assert stale.value.status_code == 422
+
+    with pytest.raises(HTTPException) as wrong_kind:
+        asyncio.run(digital_twin.robot_heartbeat(
+            sensor.id,
+            digital_twin.RobotHeartbeat(
+                status="online",
+                position={"x": 1, "y": 0, "z": 2},
+            ),
+            User(tenant_id=1),
+        ))
+    assert wrong_kind.value.status_code == 422
 
 
 def test_surveyed_device_requires_coordinate_system():

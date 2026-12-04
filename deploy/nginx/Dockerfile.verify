@@ -1,0 +1,5 @@
+FROM nginx:alpine
+RUN apk add --no-cache python3 openssl
+WORKDIR /verify
+COPY aegis-pilot.conf verify.py ./
+ENTRYPOINT ["python3", "verify.py"]

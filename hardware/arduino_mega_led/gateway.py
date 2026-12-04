@@ -24,7 +24,11 @@ class GatewayCommand(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     schema_name: Literal["aegis.device-command.v1"] = Field(alias="schema")
+    schema_version: Literal[1] = 1
     command_id: str = Field(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9-]+$")
+    idempotency_key: str | None = None
+    correlation_id: str | None = None
+    trace_id: str | None = None
     device_id: str
     tenant_id: int
     zone_id: int | None

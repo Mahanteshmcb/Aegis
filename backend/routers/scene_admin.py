@@ -9,8 +9,14 @@ from backend import models_scene as models
 from backend.services import scene_simulator
 from backend.services import scene as scene_service
 from backend import realtime
-from backend.models.lab_automation import AutomationJob
+from backend.models.lab_automation import AutomationDevice, AutomationJob
+from backend.services.device_safety import (
+    command_audit_details,
+    command_block_reason,
+    command_requires_confirmation,
+)
 from datetime import datetime
+from uuid import uuid4
 try:
     from croniter import croniter
 except Exception:
@@ -35,11 +41,11 @@ def _require_superadmin(actor):
 
 def _record_scene_admin_action(
     db: Session, actor, event_type: str, entity_id: str, details: dict,
-    entity_type: str = "scene_simulator",
+    entity_type: str = "scene_simulator", outcome: str = "success",
 ):
     return record_actor_audit_event(
         db, _tenant_id(actor), actor, event_type, entity_type, entity_id, details,
-        blockchain=get_blockchain_connector(),
+        blockchain=get_blockchain_connector(), outcome=outcome,
     )
 
 
@@ -84,20 +90,31 @@ def simulation_status():
 @router.post("/command")
 def send_command(payload: Dict, current_admin=Depends(get_current_admin), db: Session = Depends(get_db)):
     _require_superadmin(current_admin)
-    """Send a generic command to realtime clients. Example payload: {"event":"robot:command","target_id":1,"command":"start","params":{}}"""
-    event = payload.get("event")
-    if not event:
-        raise HTTPException(status_code=400, detail="Missing 'event' in payload")
-    try:
-        # best-effort emit
-        realtime.sio.emit(event, payload)
-    except Exception:
-        realtime.logger.exception("Failed to emit command event")
+    """Reject the legacy unrestricted dispatch path until it uses governed adapters."""
+    command_id = str(uuid4())
     _record_scene_admin_action(
-        db, current_admin, "scene_command_dispatched", "global",
-        {"event": event, "target_id": payload.get("target_id"), "command": payload.get("command")},
+        db, current_admin, "scene_command_dispatched", command_id,
+        {
+            **command_audit_details(
+                db,
+                _tenant_id(current_admin),
+                command_id=command_id,
+                command=str(payload.get("command") or ""),
+                parameters=payload.get("parameters") if isinstance(payload.get("parameters"), dict) else {},
+                decision="blocked",
+                category="ungoverned_dispatch",
+                reason="Use a tenant-scoped command endpoint with safety and adapter acknowledgment",
+            ),
+            "event": payload.get("event"),
+            "target_id": payload.get("target_id"),
+        },
+        outcome="blocked",
     )
-    return {"sent": True, "event": event}
+    db.commit()
+    raise HTTPException(
+        status_code=410,
+        detail="Unrestricted scene commands are disabled; use a governed device-control endpoint",
+    )
 
 
 @router.post("/job")
@@ -114,15 +131,120 @@ def create_job(
         name = payload.get("name") or payload.get("command")
         cmd = payload.get("command")
         params = payload.get("parameters") or {}
+        confirmed = payload.get("confirmed") is True
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise HTTPException(status_code=422, detail="A device command is required")
+        if not isinstance(params, dict):
+            raise HTTPException(status_code=422, detail="Command parameters must be an object")
         scheduled = payload.get("scheduled_at")
         recurring = bool(payload.get("recurring", False))
         tenant_id = _tenant_id(current_user)
         device_id = payload.get("device_id")
         cron_expr = payload.get("cron")
+        command_id = str(uuid4())
 
         # If device_id is provided, require admin role
         if device_id and not has_permission(current_user, "admin.access"):
             raise HTTPException(status_code=403, detail='Admin role required to target devices')
+        operator_confirmed = False
+        if device_id:
+            device = db.query(AutomationDevice).filter(
+                AutomationDevice.id == device_id,
+                AutomationDevice.tenant_id == tenant_id,
+            ).first()
+            if device is None:
+                raise HTTPException(status_code=404, detail="Device not found")
+            block = command_block_reason(
+                db,
+                device,
+                tenant_id,
+                command=cmd,
+                parameters=params,
+            )
+            if block:
+                category, reason = block
+                _record_scene_admin_action(
+                    db,
+                    current_user,
+                    "scene_automation_command_blocked",
+                    str(device.id),
+                    command_audit_details(
+                        db,
+                        tenant_id,
+                        command_id=command_id,
+                        command=cmd,
+                        parameters=params,
+                        decision="blocked",
+                        category=category,
+                        reason=reason,
+                        confirmation_required=command_requires_confirmation(
+                            device, cmd
+                        ),
+                        operator_confirmed=confirmed,
+                    ),
+                    entity_type="automation_device",
+                    outcome="blocked",
+                )
+                db.commit()
+                status_code = (
+                    423 if category in {"interlock", "safety"}
+                    else 403 if category in {"tenant", "authority"}
+                    else 422 if category in {"command", "bounds"}
+                    else 409
+                )
+                raise HTTPException(status_code=status_code, detail=reason)
+            confirmation_required = command_requires_confirmation(device, cmd)
+            if confirmation_required and not confirmed:
+                reason = "Operator confirmation is required for this scheduled device command"
+                _record_scene_admin_action(
+                    db,
+                    current_user,
+                    "scene_automation_command_blocked",
+                    str(device.id),
+                    command_audit_details(
+                        db,
+                        tenant_id,
+                        command_id=command_id,
+                        command=cmd,
+                        parameters=params,
+                        decision="blocked",
+                        category="confirmation",
+                        reason=reason,
+                        confirmation_required=True,
+                        operator_confirmed=False,
+                    ),
+                    entity_type="automation_device",
+                    outcome="blocked",
+                )
+                db.commit()
+                raise HTTPException(
+                    status_code=428,
+                    detail=reason,
+                )
+            operator_confirmed = confirmed
+        else:
+            _record_scene_admin_action(
+                db,
+                current_user,
+                "scene_automation_command_blocked",
+                command_id,
+                {
+                    "command_id": command_id,
+                    "command": cmd,
+                    "parameter_names": sorted(params),
+                    "decision": "blocked",
+                    "block_category": "availability",
+                    "block_reason": "A tenant-owned device is required for scheduled commands",
+                    "input_references": [],
+                },
+                entity_type="automation_job",
+                outcome="blocked",
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=422,
+                detail="A tenant-owned device is required for scheduled commands",
+            )
 
         # Parse scheduled_at with timezone-aware parser if available
         scheduled_at = None
@@ -157,15 +279,18 @@ def create_job(
             scheduled_at=scheduled_at,
             cron=cron_expr,
             recurring=recurring,
+            operator_confirmed=operator_confirmed,
             status="pending",
         )
         db.add(job)
         db.flush()
         _record_scene_admin_action(
             db, current_user, "scene_automation_job_created", str(job.id),
-            {"name": job.name, "command": job.command, "device_id": job.device_id,
+            {"command_id": command_id, "decision": "scheduled",
+             "name": job.name, "command": job.command, "device_id": job.device_id,
              "scheduled_at": job.scheduled_at.isoformat() if job.scheduled_at else None,
-             "recurring": job.recurring, "parameter_names": sorted(params)},
+             "recurring": job.recurring, "parameter_names": sorted(params),
+             "operator_confirmed": operator_confirmed},
             entity_type="automation_job",
         )
         db.refresh(job)
@@ -304,7 +429,7 @@ def seed_demo(current_admin=Depends(get_current_admin), db: Session = Depends(ge
                 "id": ent.id, "name": ent.name, "type": ent.type,
                 "x": ent.x, "y": ent.y, "z": ent.z, "rotation": ent.rotation,
                 "state": ent.state or {},
-            }))
+            }, tenant_id))
         except RuntimeError:
             pass
 

@@ -14,8 +14,23 @@ const normalizePosition = (position) => {
   return [0, 1, 2].map((index) => finiteNumber(value[index], 0));
 };
 
-function NatureAsset({ file, position, rotation = [0, 0, 0], targetHeight = 2, scale = 1 }) {
+function NatureAsset({
+  file,
+  position,
+  rotation = [0, 0, 0],
+  targetHeight = 2,
+  scale = 1,
+  dimensions,
+  onClick,
+}) {
   const { scene } = useGLTF(`${ASSET_ROOT}/${file}.glb`);
+  const dimensionX = dimensions?.[0];
+  const dimensionY = dimensions?.[1];
+  const dimensionZ = dimensions?.[2];
+  const targetDimensions = useMemo(
+    () => (dimensionX === undefined ? null : [dimensionX, dimensionY, dimensionZ]),
+    [dimensionX, dimensionY, dimensionZ],
+  );
   const model = useMemo(() => {
     const clone = scene.clone(true);
     clone.traverse((object) => {
@@ -32,15 +47,27 @@ function NatureAsset({ file, position, rotation = [0, 0, 0], targetHeight = 2, s
 
     const bounds = new Box3().setFromObject(clone);
     const size = bounds.getSize(new Vector3());
-    const height = Math.max(finiteNumber(size.y, 1), 1);
-    clone.scale.setScalar((finiteNumber(targetHeight, 2) / height) * finiteNumber(scale, 1));
+    if (targetDimensions) {
+      clone.scale.set(
+        finiteNumber(targetDimensions[0], size.x) / Math.max(finiteNumber(size.x, 1), 0.001),
+        finiteNumber(targetDimensions[1], size.y) / Math.max(finiteNumber(size.y, 1), 0.001),
+        finiteNumber(targetDimensions[2], size.z) / Math.max(finiteNumber(size.z, 1), 0.001),
+      );
+    } else {
+      const height = Math.max(finiteNumber(size.y, 1), 1);
+      clone.scale.setScalar((finiteNumber(targetHeight, 2) / height) * finiteNumber(scale, 1));
+    }
     const scaledBounds = new Box3().setFromObject(clone);
     const center = scaledBounds.getCenter(new Vector3());
     clone.position.set(-finiteNumber(center.x), -finiteNumber(scaledBounds.min.y), -finiteNumber(center.z));
     return clone;
-  }, [scene, targetHeight, scale]);
+  }, [scene, targetHeight, scale, targetDimensions]);
 
-  return <primitive object={model} position={normalizePosition(position)} rotation={rotation} castShadow receiveShadow />;
+  return <primitive object={model} position={normalizePosition(position)} rotation={rotation} castShadow receiveShadow onClick={onClick} />;
+}
+
+export function KenneyNatureAsset({ file, targetHeight = 2, scale = 1, dimensions, onClick }) {
+  return <NatureAsset file={file} targetHeight={targetHeight} scale={scale} dimensions={dimensions} onClick={onClick} />;
 }
 
 const landscapeAssets = [

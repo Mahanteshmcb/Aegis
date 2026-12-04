@@ -4,6 +4,8 @@ import { Activity, ArrowLeft, Power, PowerOff } from 'lucide-react';
 import Layout3D from '../components/Layout3D';
 import Card3D from '../components/Card3D';
 import useCurrentUser from '../hooks/useCurrentUser';
+import DigitalTwinDeviceForm from '../components/forms/DigitalTwinDeviceForm';
+import DeviceConnectionNotice from '../components/DeviceConnectionNotice';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
 
@@ -13,7 +15,12 @@ export default function ActuatorsPage() {
   const [loadingData, setLoadingData] = useState(true);
   const [error, setError] = useState('');
   const [commandingId, setCommandingId] = useState(null);
+  const [zones, setZones] = useState([]);
+  const [editor, setEditor] = useState(null);
+  const [saving, setSaving] = useState(false);
   const canControl = ['admin', 'superadmin', 'manager', 'operator'].includes(String(user?.role || '').toLowerCase());
+  const canManageDevices = user?.permissions?.includes('devices.manage')
+    || ['admin', 'superadmin', 'operator'].includes(String(user?.role || '').toLowerCase());
 
   const fetchActuators = useCallback(async () => {
     if (!token) return;
@@ -32,6 +39,7 @@ export default function ActuatorsPage() {
       const payload = await response.json().catch(() => []);
       const rows = Array.isArray(payload) ? payload : [];
       const zonePayload = zonesResponse?.ok ? await zonesResponse.json().catch(() => []) : [];
+      setZones(Array.isArray(zonePayload) ? zonePayload : []);
       const zoneNames = new Map((Array.isArray(zonePayload) ? zonePayload : []).map((zone) => [String(zone.id), zone.name]));
       setActuators(
         rows
@@ -53,7 +61,40 @@ export default function ActuatorsPage() {
     }
   }, [token]);
 
+  async function saveActuator(payload) {
+    if (!token) throw new Error('Your session has expired. Sign in again.');
+    const currentActuator = editor?.device;
+    setSaving(true);
+    try {
+      const response = await fetch(
+        `${API_URL}/api/v1/digital-twin/devices${currentActuator ? `/${currentActuator.id}` : ''}`,
+        {
+          method: currentActuator ? 'PUT' : 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            ...(currentActuator?.last_updated ? { expected_last_updated: currentActuator.last_updated } : {}),
+          }),
+        },
+      );
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Unable to save actuator configuration.');
+      setEditor(null);
+      await fetchActuators();
+    } finally {
+      setSaving(false);
+    }
+  }
+
   const updateActuatorState = async (actuatorId, command) => {
+    const actuator = actuators.find((item) => item.id === actuatorId);
+    const confirmationRequired = command !== 'stop' && command !== 'off'
+      && (actuator?.commissioned !== true
+        || actuator?.adapter_type !== 'simulation'
+        || actuator?.automation_policy?.require_operator_confirmation === true);
+    if (confirmationRequired && !window.confirm(
+      `Confirm ${command} for ${actuator?.name || 'this device'}? This device is uncommissioned or requires confirmation.`,
+    )) return;
     try {
       setCommandingId(actuatorId);
       setError('');
@@ -63,7 +104,7 @@ export default function ActuatorsPage() {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ command, parameters: {} }),
+        body: JSON.stringify({ command, parameters: {}, confirmed: confirmationRequired }),
       });
 
       if (!response.ok) {
@@ -107,6 +148,7 @@ export default function ActuatorsPage() {
       subtitle="Manual automation operations and actuator state monitoring"
     >
       <div className="space-y-6">
+        <DeviceConnectionNotice token={token} />
         <div className="flex items-center justify-between gap-3">
           <Link href="/estate-dashboard" className="inline-flex items-center gap-2 text-sm text-cyan-300 hover:text-cyan-200">
             <ArrowLeft size={16} /> Back to Estate Dashboard
@@ -118,7 +160,26 @@ export default function ActuatorsPage() {
           >
             {loadingData ? 'Refreshing...' : 'Refresh'}
           </button>
+          {canManageDevices && (
+            <button onClick={() => setEditor({ device: null, defaultKind: 'actuator' })} className="rounded bg-cyan-600 px-3 py-2 text-xs font-semibold text-white">
+              Add actuator
+            </button>
+          )}
         </div>
+
+        {editor && (
+          <DigitalTwinDeviceForm
+            key={editor.device?.id || 'new-actuator'}
+            device={editor.device}
+            defaultKind="actuator"
+            zones={zones}
+            token={token}
+            submitting={saving}
+            lockKind
+            onSubmit={saveActuator}
+            onCancel={() => setEditor(null)}
+          />
+        )}
 
         <div className="grid gap-4 md:grid-cols-3">
           <Card3D variant="primary">
@@ -159,6 +220,7 @@ export default function ActuatorsPage() {
                     <th className="px-4 py-3">State</th>
                     <th className="px-4 py-3">Mode / Health</th>
                     <th className="px-4 py-3">Command</th>
+                    {canManageDevices && <th className="px-4 py-3">Configuration</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800 text-slate-200">
@@ -196,6 +258,11 @@ export default function ActuatorsPage() {
                           </button>
                         </div>
                       </td>
+                      {canManageDevices && (
+                        <td className="px-4 py-3">
+                          <button onClick={() => setEditor({ device: actuator, defaultKind: 'actuator' })} className="rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-200">Edit</button>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>

@@ -62,6 +62,8 @@ except Exception as e:
 
 logger = logging.getLogger(__name__)
 
+BLOCKCHAIN_RPC_TIMEOUT_SECONDS = 3
+
 class BlockchainConnector:
     """
     Manages connection to the private Aegis blockchain network and contract interactions.
@@ -107,7 +109,10 @@ class BlockchainConnector:
             return False
 
         try:
-            self.w3 = Web3(Web3.HTTPProvider(self.rpc_url))
+            self.w3 = Web3(Web3.HTTPProvider(
+                self.rpc_url,
+                request_kwargs={"timeout": BLOCKCHAIN_RPC_TIMEOUT_SECONDS},
+            ))
 
             if not self.w3.is_connected():
                 logger.error(f"Failed to connect to blockchain at {self.rpc_url}")

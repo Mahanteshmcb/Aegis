@@ -1,6 +1,6 @@
 import asyncio
 import pytest
-from backend.database import SessionLocal, Base
+from datetime import datetime
 from backend.models.lab_automation import AutomationJob
 from backend import models_scene as models_scene
 from backend.services import automation_scheduler
@@ -16,23 +16,13 @@ def noop_realtime_emit(monkeypatch):
     yield
 
 
-def test_execute_job_moves_entity():
+def test_execute_job_moves_entity(test_db):
     # Create entity and job, run _execute_job and assert entity moved
-    Base.metadata.create_all(bind=SessionLocal.kw['bind'])
-    session = SessionLocal()
+    session = test_db()
     try:
-        session.query(models_scene.SceneEntity).delete()
-        from backend.models.lab_automation import AutomationExecutionLog
-        session.query(AutomationExecutionLog).delete()
-        session.query(AutomationJob).delete()
         from backend.models.lab_automation import AutomationDevice
-        session.query(AutomationDevice).delete()
-        # Avoid deleting the tenant table directly; some other tests may have created tenant rows
-        # and SQLite will reject this when foreign keys are still present. Create a fresh tenant
-        # instead so the test remains isolated without cross-test cleanup conflicts.
         from backend.models_db import Tenant
 
-        # Ensure a tenant exists for FK constraints
         import uuid
         tenant = Tenant(name=f'Test Tenant {uuid.uuid4().hex[:8]}')
         session.add(tenant)
@@ -51,13 +41,34 @@ def test_execute_job_moves_entity():
         session.refresh(ent)
 
         # create an AutomationDevice with explicit id matching the SceneEntity so the scheduler can find the scene object
-        device = AutomationDevice(id=ent.id, tenant_id=tenant.id, name='DeviceForTest', device_type='robot')
+        device = AutomationDevice(
+            id=ent.id,
+            tenant_id=tenant.id,
+            name='DeviceForTest',
+            device_type='robot',
+            status='online',
+            last_seen=datetime.utcnow(),
+            capabilities={
+                "operating_bounds": {
+                    "dx": {"min": -10, "max": 10},
+                    "dy": {"min": -10, "max": 10},
+                },
+            },
+        )
         session.add(device)
         session.commit()
         session.refresh(device)
 
         # create job targeting the device/entity
-        job = AutomationJob(tenant_id=tenant.id, device_id=device.id, name='MoveTest', command='robot:command', parameters={'dx': 2, 'dy': 1}, status='pending')
+        job = AutomationJob(
+            tenant_id=tenant.id,
+            device_id=device.id,
+            name='MoveTest',
+            command='start',
+            parameters={'dx': 2, 'dy': 1},
+            operator_confirmed=True,
+            status='pending',
+        )
         session.add(job)
         session.commit()
         session.refresh(job)

@@ -1,6 +1,20 @@
 import pytest
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from types import SimpleNamespace
+
+from backend.models.digital_twin import DigitalTwinDevice
+
+
+def patch_robotics_unavailable(monkeypatch):
+    from backend.routers import robotics
+
+    monkeypatch.setattr(
+        robotics,
+        "get_robotics_connector",
+        lambda: SimpleNamespace(is_connected=False),
+    )
 
 
 def auth_headers(client, email="robotics@example.com", password="testpass", tenant_name="Robotics Tenant"):
@@ -19,17 +33,70 @@ def auth_headers(client, email="robotics@example.com", password="testpass", tena
     return {"Authorization": f"Bearer {token}"}
 
 
+def register_twin_robot(test_db, device_id, **overrides):
+    db = test_db()
+    try:
+        defaults = {
+            "automation_policy": {
+                "allowed_robot_operations": ["HARVEST"],
+                "operating_bounds": {
+                    "harvest.location.x": {"min": 0, "max": 100},
+                    "harvest.location.y": {"min": 0, "max": 100},
+                    "harvest.location.z": {"min": 0, "max": 100},
+                    "harvest.estimated_yield_kg": {"min": 0, "max": 100},
+                },
+            },
+            "commissioned": True,
+        }
+        defaults.update(overrides)
+        robot = DigitalTwinDevice(
+            tenant_id=1,
+            device_id=device_id,
+            name=device_id,
+            kind="robot",
+            device_type="Aegis rover",
+            status="online",
+            control_mode="manual",
+            last_updated=datetime.utcnow(),
+            **defaults,
+        )
+        db.add(robot)
+        db.commit()
+        return robot.id
+    finally:
+        db.close()
+
+
+def signed_role_headers(tenant_id, role):
+    import jwt
+    from backend.config import settings
+
+    token = jwt.encode(
+        {
+            "sub": f"{role}-{tenant_id}@example.com",
+            "tenant_id": tenant_id,
+            "role": role,
+        },
+        settings.jwt_secret_key,
+        algorithm=settings.jwt_algorithm,
+    )
+    return {"Authorization": f"Bearer {token}"}
+
+
 def test_robotics_health_endpoint(client):
     headers = auth_headers(client)
     response = client.get("/api/v1/robotics/health", headers=headers)
     assert response.status_code == 200
     data = response.json()
-    assert data["status"] in ("connected", "fallback")
+    assert data["status"] in ("connected", "disconnected")
     assert isinstance(data["connected"], bool)
     assert "service_address" in data
 
 
-def test_robotics_register_and_task_routes(client):
+def test_robotics_register_and_task_routes_fail_closed_when_grpc_is_unavailable(
+    client, monkeypatch, test_db
+):
+    patch_robotics_unavailable(monkeypatch)
     headers = auth_headers(client)
     register_payload = {
         "robot_id": "ROVER-001",
@@ -39,11 +106,10 @@ def test_robotics_register_and_task_routes(client):
         "capabilities": {"navigation": "true", "payload_kg": "50"}
     }
     register_response = client.post("/api/v1/robotics/register", json=register_payload, headers=headers)
-    assert register_response.status_code == 200
-    register_data = register_response.json()
-    assert register_data["status"] == "success"
-    assert register_data["data"]["authenticated"] is True
+    assert register_response.status_code == 503
+    assert "not dispatched" in register_response.json()["detail"]
 
+    register_twin_robot(test_db, "ROVER-001")
     task_payload = {
         "task_id": "TASK-001",
         "robot_id": "ROVER-001",
@@ -51,33 +117,178 @@ def test_robotics_register_and_task_routes(client):
         "priority": 5,
         "task_detail": {"harvest": {"crop_id": "CRP-100", "location": {"x": 10.0, "y": 5.0, "z": 0.0}, "crop_species": "tomato", "estimated_yield_kg": 12, "use_gentle_mode": True}},
         "timeout_seconds": 120,
-        "metadata": {"batch_id": "BATCH-001"}
+        "metadata": {"batch_id": "BATCH-001"},
+        "confirmed": True,
     }
     task_response = client.post("/api/v1/robotics/tasks", json=task_payload, headers=headers)
-    assert task_response.status_code == 200
-    task_data = task_response.json()
-    assert task_data["status"] == "success"
-    assert task_data["data"]["task_id"] == "TASK-001"
+    assert task_response.status_code == 503
+    assert "not dispatched" in task_response.json()["detail"]
 
     active_response = client.get("/api/v1/robotics/active", headers=headers)
-    assert active_response.status_code == 200
-    active_data = active_response.json()
-    assert isinstance(active_data, list)
-    assert len(active_data) >= 1
+    assert active_response.status_code == 503
 
 
-def test_robotics_active_endpoint_reports_active_robot_status(client):
+def test_robot_task_requires_explicit_confirmation_and_audits_unavailable_service(
+    client, monkeypatch, test_db
+):
+    from backend.models_db import AuditLog
+
+    patch_robotics_unavailable(monkeypatch)
+    headers = auth_headers(client)
+    register_twin_robot(
+        test_db,
+        "physical-rover-confirmation",
+        adapter_type="grpc",
+        simulation_enabled=False,
+        automation_policy={
+            "allowed_robot_operations": ["HARVEST"],
+            "operating_bounds": {
+                "harvest.location.x": {"min": 0, "max": 10},
+                "harvest.location.y": {"min": 0, "max": 10},
+                "harvest.location.z": {"min": 0, "max": 5},
+                "harvest.estimated_yield_kg": {"min": 0, "max": 100},
+            },
+        },
+    )
+    payload = {
+        "task_id": "confirmation-harvest-1",
+        "robot_id": "physical-rover-confirmation",
+        "operation_type": "HARVEST",
+        "task_detail": {
+            "harvest": {
+                "location": {"x": 1, "y": 2, "z": 0},
+                "estimated_yield_kg": 12,
+            }
+        },
+    }
+
+    blocked = client.post("/api/v1/robotics/tasks", json=payload, headers=headers)
+    assert blocked.status_code == 428
+
+    unavailable = client.post(
+        "/api/v1/robotics/tasks",
+        json={**payload, "confirmed": True},
+        headers=headers,
+    )
+    assert unavailable.status_code == 503
+
+    with test_db() as db:
+        decisions = db.query(AuditLog).filter_by(
+            entity_id="physical-rover-confirmation",
+        ).all()
+        assert any(
+            row.event_type == "robot_task_command_blocked"
+            and row.details["block_category"] == "confirmation"
+            for row in decisions
+        )
+        assert any(
+            row.event_type == "robot_task_command_failed"
+            and row.outcome == "failure"
+            for row in decisions
+        )
+
+
+def test_legacy_robot_stop_and_cancel_are_permission_and_tenant_scoped(
+        client, monkeypatch, test_db
+):
+        headers = auth_headers(client)
+        robot_id = "tenant-owned-legacy-robot"
+        register_twin_robot(test_db, robot_id)
+        calls = []
+
+        def dispatch(operation):
+            def call(**kwargs):
+                calls.append((operation, kwargs))
+                return {"status": "accepted", "message": f"{operation} accepted"}
+            return call
+
+        connector = SimpleNamespace(
+            is_connected=True,
+            emergency_stop=dispatch("stop"),
+            cancel_task=dispatch("cancel"),
+        )
+        from backend.routers import robotics
+        monkeypatch.setattr(robotics, "get_robotics_connector", lambda: connector)
+
+        for path in ("/emergency-stop", "/cancel-task"):
+            denied = client.post(
+                f"/api/v1/robotics{path}",
+                json={"robot_id": robot_id},
+                headers=signed_role_headers(2, "admin"),
+            )
+            assert denied.status_code == 404
+
+            forbidden = client.post(
+                f"/api/v1/robotics{path}",
+                json={"robot_id": robot_id},
+                headers=signed_role_headers(1, "viewer"),
+            )
+            assert forbidden.status_code == 403
+
+        assert calls == []
+
+        for path in ("/emergency-stop", "/cancel-task"):
+            response = client.post(
+                f"/api/v1/robotics{path}",
+                json={"robot_id": robot_id},
+                headers=headers,
+            )
+            assert response.status_code == 200, response.text
+
+        assert [operation for operation, _ in calls] == ["stop", "cancel"]
+        assert all(call_kwargs["tenant_id"] == 1 for _, call_kwargs in calls)
+
+
+@pytest.mark.parametrize(
+        ("path", "method", "event_type"),
+        [
+            ("/emergency-stop", "emergency_stop", "robot_emergency_stop_failed"),
+            ("/cancel-task", "cancel_task", "robot_cancel_task_failed"),
+        ],
+)
+def test_legacy_robot_commands_reject_negative_acknowledgments_and_audit(
+        client, monkeypatch, test_db, path, method, event_type
+):
+        from backend.models_db import AuditLog
+
+        headers = auth_headers(client)
+        robot_id = f"negative-ack-{method}"
+        register_twin_robot(test_db, robot_id)
+        connector = SimpleNamespace(
+            is_connected=True,
+            **{method: lambda **_kwargs: {"status": "failed", "message": "rejected"}},
+        )
+        from backend.routers import robotics
+        monkeypatch.setattr(robotics, "get_robotics_connector", lambda: connector)
+
+        response = client.post(
+            f"/api/v1/robotics{path}",
+            json={"robot_id": robot_id},
+            headers=headers,
+        )
+
+        assert response.status_code == 502
+        assert "not confirmed" in response.json()["detail"].lower()
+        with test_db() as db:
+            failure = db.query(AuditLog).filter_by(
+                event_type=event_type,
+                entity_id=robot_id,
+                outcome="failure",
+            ).one()
+            assert failure.details["decision"] == "failed"
+            assert failure.details["acknowledgment"]["response"]["status"] == "failed"
+
+
+def test_robotics_active_endpoint_does_not_invent_robot_status(client, monkeypatch):
+    patch_robotics_unavailable(monkeypatch)
     headers = auth_headers(client)
     response = client.get("/api/v1/robotics/active", headers=headers)
-    assert response.status_code == 200
-    data = response.json()
-    assert isinstance(data, list)
-    assert len(data) >= 1
-    assert any((robot.get("status") or "").lower() == "active" for robot in data)
+    assert response.status_code == 503
 
 
-def test_robotics_concurrent_multi_robot_dispatch(client):
+def test_robotics_concurrent_multi_robot_dispatch(client, monkeypatch):
     """Test that multiple robots can be controlled concurrently."""
+    patch_robotics_unavailable(monkeypatch)
     headers = auth_headers(client)
     
     def send_robot_command(robot_id: int, task_id: int):
@@ -97,8 +308,8 @@ def test_robotics_concurrent_multi_robot_dispatch(client):
         futures = [executor.submit(send_robot_command, i, i) for i in range(1, 11)]
         results = [f.result() for f in futures]
     
-    # All 10 concurrent requests should succeed
-    assert all(results), f"Some requests failed: {results}"
+    # Unavailable gRPC must not report any dispatched tasks as successful.
+    assert not any(results), f"Unexpected task success while gRPC was unavailable: {results}"
     assert len(results) == 10
 
 
@@ -112,6 +323,7 @@ def test_robotics_task_scheduling_and_assignment(client):
             "priority": 7,
             "zone_id": "ZONE-1",
             "task_detail": {"harvest": {"crop_id": "CRP-001", "location": {"x": 1.0, "y": 2.0, "z": 0.0}}},
+            "confirmed": True,
         },
         {
             "task_id": "SCHED-002",
@@ -119,6 +331,7 @@ def test_robotics_task_scheduling_and_assignment(client):
             "priority": 9,
             "zone_id": "ZONE-1",
             "task_detail": {"plant": {"species": "beans", "position": {"x": 2.0, "y": 3.0, "z": 0.0}}},
+            "confirmed": True,
         },
         {
             "task_id": "SCHED-003",
@@ -126,6 +339,7 @@ def test_robotics_task_scheduling_and_assignment(client):
             "priority": 5,
             "zone_id": "ZONE-2",
             "task_detail": {"spray": {"product": "biofungicide", "area": "sector_a"}},
+            "confirmed": True,
         },
     ]
 
@@ -147,7 +361,7 @@ def test_robotics_task_scheduling_and_assignment(client):
     assert assign_response.status_code == 200
     assign_data = assign_response.json()
     assert assign_data["status"] == "success"
-    assert assign_data["data"]["assigned_count"] >= 1
+    assert assign_data["data"]["assigned_count"] == 0
     assert isinstance(assign_data["data"]["assigned_tasks"], list)
     assert assign_data["data"]["queue_length"] == 3
 
@@ -169,6 +383,7 @@ def test_robotics_cancel_scheduled_task(client):
         "priority": 5,
         "zone_id": "ZONE-1",
         "task_detail": {"harvest": {"crop_id": "CRP-001", "location": {"x": 1.0, "y": 2.0, "z": 0.0}}},
+        "confirmed": True,
     }
     enqueue_response = client.post("/api/v1/robotics/schedule/enqueue", json=enqueue_payload, headers=headers)
     assert enqueue_response.status_code == 200
@@ -199,7 +414,8 @@ def test_robotics_cancel_scheduled_task(client):
     assert cancel_nonexistent_response.status_code == 404
 
 
-def test_robotics_fleet_coordination_and_optimization(client):
+def test_robotics_fleet_coordination_and_optimization(client, monkeypatch):
+    patch_robotics_unavailable(monkeypatch)
     headers = auth_headers(client)
 
     fleet_request = {
@@ -210,35 +426,21 @@ def test_robotics_fleet_coordination_and_optimization(client):
         "task_parameters": {"crop_type": "tomato", "harvest_priority": "high"}
     }
     fleet_response = client.post("/api/v1/robotics/fleet/coordinate", json=fleet_request, headers=headers)
-    assert fleet_response.status_code == 200
-    coord_data = fleet_response.json()
-    assert coord_data["task_id"].startswith("fleet-HARVEST")
-    assert coord_data["coordination_status"] in ("QUEUED", "STATUS_UNSPECIFIED")
-    assert isinstance(coord_data["assigned_robots"], list)
+    assert fleet_response.status_code == 503
 
     optimize_request = {
         "zone_id": "ZONE-1",
         "optimization_criteria": {"efficiency": 0.9, "safety": 0.95, "energy": 0.85}
     }
     optimize_response = client.post("/api/v1/robotics/fleet/optimize", json=optimize_request, headers=headers)
-    assert optimize_response.status_code == 200
-    opt_data = optimize_response.json()
-    assert "optimization_id" in opt_data
-    assert opt_data["zone_id"] == "ZONE-1"
-    assert isinstance(opt_data["recommended_deployments"], list)
+    assert optimize_response.status_code == 503
 
     status_response = client.get("/api/v1/robotics/fleet/status?zone_id=ZONE-1", headers=headers)
-    assert status_response.status_code == 200
-    status_data = status_response.json()
-    assert status_data["total_robots"] >= 0
-    assert "zone_status" in status_data
+    assert status_response.status_code == 503
 
     emergency_request = {"zone_id": "ZONE-1", "reason": "maintenance"}
     emergency_response = client.post("/api/v1/robotics/fleet/emergency-stop", json=emergency_request, headers=headers)
-    assert emergency_response.status_code == 200
-    emergency_data = emergency_response.json()
-    assert emergency_data["emergency_stop_issued"] is True
-    assert emergency_data["reason"] == "maintenance"
+    assert emergency_response.status_code == 503
 
 
 def test_robotics_emergency_response_protocols(client):
@@ -342,19 +544,10 @@ def test_robotics_emergency_response_protocols(client):
     assert override_data["action_type"] == "system_reset"
     assert override_data["status"] == "completed"
 
-    headers = auth_headers(client)
-
     # Test real-time status endpoint
     status_response = client.get("/api/v1/robotics/monitoring/real-time-status", headers=headers)
-    assert status_response.status_code == 200
-    status_data = status_response.json()
-    assert "timestamp" in status_data
-    assert "system_health" in status_data
-    assert "fleet_status" in status_data
-    assert "robot_health" in status_data
-    assert "active_alerts" in status_data
-    assert "performance_metrics" in status_data
-    assert "last_updated" in status_data
+    assert status_response.status_code == 503
+    assert "fleet status" in status_response.json()["detail"].lower()
 
     # Test alerts endpoint
     alerts_response = client.get("/api/v1/robotics/monitoring/alerts", headers=headers)
@@ -364,12 +557,8 @@ def test_robotics_emergency_response_protocols(client):
 
     # Test monitoring dashboard endpoint
     dashboard_response = client.get("/api/v1/robotics/monitoring/dashboard", headers=headers)
-    assert dashboard_response.status_code == 200
-    dashboard_data = dashboard_response.json()
-    assert "real_time_status" in dashboard_data
-    assert "historical_data" in dashboard_data
-    assert "alerts_summary" in dashboard_data
-    assert "recommendations" in dashboard_data
+    assert dashboard_response.status_code == 503
+    assert "fleet status" in dashboard_response.json()["detail"].lower()
 
     # Test recording health snapshot
     health_snapshot = {
@@ -559,6 +748,7 @@ def test_robotics_emergency_restore_without_login(client):
     restore_response = client.post(
         "/api/v1/robotics/sync/recover/bootstrap",
         json={"snapshot_id": snapshot_id},
+        headers=headers,
     )
     assert restore_response.status_code == 200
     restore_data = restore_response.json()

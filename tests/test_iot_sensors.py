@@ -172,22 +172,25 @@ class TestSensorConnector:
     async def test_sensor_health_retrieval(self, setup_connector):
         """Test getting sensor health status."""
         connector = setup_connector
+        connector.connected = True
+        connector.channel = AsyncMock()
 
-        with patch.object(connector, '_get_mycelial_stub', return_value=AsyncMock()) as mock_stub:
-            # Mock the GetMycelialProbeHealth response
+        with patch.object(connector, '_get_management_stub', return_value=AsyncMock()) as mock_stub:
             mock_response = AsyncMock()
             mock_response.sensor_id = "myco_001"
             mock_response.status = SensorStatus.SENSOR_ACTIVE
             mock_response.battery_level = 0.85
             mock_response.signal_strength = 0.92
-            mock_stub.GetMycelialProbeHealth.return_value = mock_response
+            mock_stub.GetSensorHealth.return_value = mock_response
 
             health = await connector.get_sensor_health("myco_001")
 
             assert health.sensor_id == "myco_001"
             assert health.status == SensorStatus.SENSOR_ACTIVE
             assert health.battery_level == 0.85
-            mock_stub.GetMycelialProbeHealth.assert_called_once()
+            request = mock_stub.GetSensorHealth.call_args.args[0]
+            assert request.sensor_id == "myco_001"
+            assert request.schema_version == 1
 
 
 class TestSensorServicesIntegration:
@@ -229,7 +232,7 @@ def test_sensor_registration_is_audited(client):
     from backend.routers.iot_sensors import get_sensor_conn
 
     class FakeSensorConnector:
-        async def register_sensor(self, sensor_id, sensor_type, zone_id, position):
+        async def register_sensor(self, sensor_id, sensor_type, zone_id, position, tenant_id=0):
             return True
 
     app.dependency_overrides[get_sensor_conn] = FakeSensorConnector

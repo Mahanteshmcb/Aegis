@@ -4,7 +4,7 @@ import grpc
 import warnings
 
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
-import robotics_pb2 as robotics__pb2
+from . import robotics_pb2 as robotics__pb2
 
 GRPC_GENERATED_VERSION = '1.80.0'
 GRPC_VERSION = grpc.__version__
@@ -81,7 +81,7 @@ class RoboticFleetServiceStub(object):
                 _registered_method=True)
         self.ListActiveRobots = channel.unary_stream(
                 '/robotics.RoboticFleetService/ListActiveRobots',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=robotics__pb2.RobotListRequest.SerializeToString,
                 response_deserializer=robotics__pb2.RobotHealth.FromString,
                 _registered_method=True)
 
@@ -210,7 +210,7 @@ def add_RoboticFleetServiceServicer_to_server(servicer, server):
             ),
             'ListActiveRobots': grpc.unary_stream_rpc_method_handler(
                     servicer.ListActiveRobots,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=robotics__pb2.RobotListRequest.FromString,
                     response_serializer=robotics__pb2.RobotHealth.SerializeToString,
             ),
     }
@@ -459,7 +459,7 @@ class RoboticFleetService(object):
             request,
             target,
             '/robotics.RoboticFleetService/ListActiveRobots',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            robotics__pb2.RobotListRequest.SerializeToString,
             robotics__pb2.RobotHealth.FromString,
             options,
             channel_credentials,

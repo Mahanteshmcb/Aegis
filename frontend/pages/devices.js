@@ -4,6 +4,8 @@ import { Activity, ArrowLeft, Cpu } from 'lucide-react';
 import Layout3D from '../components/Layout3D';
 import Card3D from '../components/Card3D';
 import useCurrentUser from '../hooks/useCurrentUser';
+import DigitalTwinDeviceForm from '../components/forms/DigitalTwinDeviceForm';
+import DeviceConnectionNotice from '../components/DeviceConnectionNotice';
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8001';
 
@@ -20,6 +22,10 @@ export default function DevicesPage() {
   const [error, setError] = useState('');
   const [searchTerm, setSearchTerm] = useState('');
   const [kindFilter, setKindFilter] = useState('all');
+  const [zones, setZones] = useState([]);
+  const [editor, setEditor] = useState(null);
+  const [saving, setSaving] = useState(false);
+  const [canManageDevices, setCanManageDevices] = useState(false);
 
   const fetchDevices = useCallback(async () => {
     if (!token) return;
@@ -38,6 +44,11 @@ export default function DevicesPage() {
       const payload = await response.json().catch(() => []);
       const rows = Array.isArray(payload) ? payload : [];
       const zonePayload = zonesResponse?.ok ? await zonesResponse.json().catch(() => []) : [];
+      setZones(Array.isArray(zonePayload) ? zonePayload : []);
+      setCanManageDevices(
+        user?.permissions?.includes('devices.manage')
+        || ['admin', 'superadmin', 'operator'].includes(String(user?.role || '').toLowerCase()),
+      );
       const zoneNames = new Map((Array.isArray(zonePayload) ? zonePayload : []).map((zone) => [String(zone.id), zone.name]));
       setDevices(
         rows
@@ -56,7 +67,7 @@ export default function DevicesPage() {
     } finally {
       setLoadingData(false);
     }
-  }, [token]);
+  }, [token, user]);
 
   useEffect(() => {
     if (!loading && user) {
@@ -85,6 +96,47 @@ export default function DevicesPage() {
     return { total, robotCount, sensorCount, actuatorCount, online, offline, unknown: total - online - offline };
   }, [devices]);
 
+  async function saveDevice(payload) {
+    if (!token) throw new Error('Your session has expired. Sign in again.');
+    setSaving(true);
+    setError('');
+    try {
+      const currentDevice = editor?.device;
+      const response = await fetch(
+        `${API_URL}/api/v1/digital-twin/devices${currentDevice ? `/${currentDevice.id}` : ''}`,
+        {
+          method: currentDevice ? 'PUT' : 'POST',
+          headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...payload,
+            ...(currentDevice?.last_updated ? { expected_last_updated: currentDevice.last_updated } : {}),
+          }),
+        },
+      );
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Unable to save device configuration.');
+      setEditor(null);
+      await fetchDevices();
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function deleteDevice(device) {
+    if (!window.confirm(`Delete ${device.name || device.device_id}? This removes its estate record.`)) return;
+    try {
+      const response = await fetch(`${API_URL}/api/v1/digital-twin/devices/${device.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.detail || 'Unable to delete device.');
+      await fetchDevices();
+    } catch (deleteError) {
+      setError(deleteError.message || 'Unable to delete device.');
+    }
+  }
+
   return (
     <Layout3D
       title="ESTATE DEVICES"
@@ -92,6 +144,7 @@ export default function DevicesPage() {
       subtitle="Unified operational view for sensors, robots, and actuators"
     >
       <div className="space-y-6">
+      <DeviceConnectionNotice token={token} />
         <div className="flex items-center justify-between gap-3">
           <Link href="/estate-dashboard" className="inline-flex items-center gap-2 text-sm text-cyan-300 hover:text-cyan-200">
             <ArrowLeft size={16} /> Back to Estate Dashboard
@@ -103,7 +156,28 @@ export default function DevicesPage() {
           >
             {loadingData ? 'Refreshing...' : 'Refresh'}
           </button>
+          {canManageDevices && (
+            <button
+              onClick={() => setEditor({ device: null, defaultKind: kindFilter === 'all' ? 'sensor' : kindFilter })}
+              className="rounded bg-cyan-600 px-3 py-2 text-xs font-semibold text-white"
+            >
+              Add device
+            </button>
+          )}
         </div>
+
+        {editor && (
+          <DigitalTwinDeviceForm
+            key={editor.device?.id || `new-${editor.defaultKind}`}
+            device={editor.device}
+            defaultKind={editor.defaultKind}
+            zones={zones}
+            token={token}
+            submitting={saving}
+            onSubmit={saveDevice}
+            onCancel={() => setEditor(null)}
+          />
+        )}
 
         <div className="grid gap-4 md:grid-cols-5">
           <Card3D variant="primary">
@@ -167,6 +241,7 @@ export default function DevicesPage() {
                     <th className="px-4 py-3">Zone</th>
                     <th className="px-4 py-3">Control</th>
                     <th className="px-4 py-3">Last Updated</th>
+                    {canManageDevices && <th className="px-4 py-3">Actions</th>}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-800 text-slate-200">
@@ -194,6 +269,14 @@ export default function DevicesPage() {
                         <td className="px-4 py-3 text-slate-300">{device.zoneName}</td>
                         <td className="px-4 py-3 text-slate-300">{device.control_mode || 'unknown'} · {device.simulation_enabled ? 'simulation on' : 'simulation off'}</td>
                         <td className="px-4 py-3 text-slate-400">{device.last_updated ? new Date(device.last_updated).toLocaleString() : 'Unknown'}</td>
+                        {canManageDevices && (
+                          <td className="px-4 py-3">
+                            <div className="flex gap-2">
+                              <button onClick={() => setEditor({ device, defaultKind: device.kind })} className="rounded border border-cyan-700 px-2 py-1 text-xs text-cyan-200">Edit</button>
+                              <button onClick={() => deleteDevice(device)} className="rounded border border-rose-700 px-2 py-1 text-xs text-rose-200">Delete</button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   })}

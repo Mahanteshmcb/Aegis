@@ -22,6 +22,7 @@ def test_legacy_sensor_ingestion_updates_canonical_twin_once_per_alert(test_db, 
         name="Hardware threshold actuator",
         kind="actuator",
         device_type="climate_relay",
+        commissioned=True,
         automation_policy={
             "source_device_id": f"legacy-sensor-{sensor_id}",
             "direction": "above",
@@ -71,6 +72,7 @@ def test_legacy_sensor_ingestion_updates_canonical_twin_once_per_alert(test_db, 
     actuator = verify_db.query(DigitalTwinDevice).filter_by(
         device_id="hardware-threshold-actuator",
     ).one()
+    assert twin.adapter_type == "simulation"
     assert twin.simulation_enabled is False
     assert twin.state["value"] == 20.0
     assert "alert" not in twin.state
@@ -86,6 +88,13 @@ def test_legacy_sensor_ingestion_updates_canonical_twin_once_per_alert(test_db, 
         event.event_type for event in audit_events
         if (event.details or {}).get("device_id") == twin.device_id
     } == {"digital_twin.alert_started", "digital_twin.alert_recovered"}
+    alert_audit = next(
+        event for event in audit_events
+        if event.event_type == "digital_twin.alert_started"
+    )
+    assert alert_audit.details["adapter_type"] == "simulation"
+    assert alert_audit.details["simulation_enabled"] is False
+    assert alert_audit.details["commissioned"] is False
     actuator_audits = verify_db.query(AuditLog).filter(
         AuditLog.tenant_id == 1,
         AuditLog.event_type == "digital_twin.automation_actuated",

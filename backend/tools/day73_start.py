@@ -81,7 +81,8 @@ def seed_entities(db):
                             "z": ent.z,
                             "rotation": ent.rotation,
                             "state": ent.state or {},
-                        }
+                        },
+                        ent.tenant_id,
                     )
                 )
             except Exception:

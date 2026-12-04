@@ -59,7 +59,7 @@ for /l %%N in (1,1,90) do (
         set "RPC_READY=1"
         goto :rpc_ready
     )
-    timeout /t 1 /nobreak >nul
+    powershell -NoProfile -Command "Start-Sleep -Seconds 1" >nul
 )
 :rpc_ready
 if not "!RPC_READY!"=="1" (

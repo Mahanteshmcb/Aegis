@@ -1,30 +1,27 @@
 export const AUTH_TOKEN_KEY = 'aegis_token';
 export const REFRESH_TOKEN_KEY = 'aegis_refresh_token';
+let inMemoryAuthToken = null;
+let inMemoryRefreshToken = null;
 
 export const getAuthToken = () => {
-  if (typeof window === 'undefined') return null;
-  return localStorage.getItem(AUTH_TOKEN_KEY);
+  return inMemoryAuthToken;
 };
 
 export const setAuthToken = (token) => {
-  if (typeof window === 'undefined') return;
-  localStorage.setItem(AUTH_TOKEN_KEY, token);
+  inMemoryAuthToken = token || null;
 };
 
 export const getRefreshToken = () => {
-  if (typeof window === 'undefined') return null;
-  return localStorage.getItem(REFRESH_TOKEN_KEY);
+  return inMemoryRefreshToken;
 };
 
 export const setRefreshToken = (token) => {
-  if (typeof window === 'undefined' || !token) return;
-  localStorage.setItem(REFRESH_TOKEN_KEY, token);
+  inMemoryRefreshToken = token || null;
 };
 
 export const clearAuthToken = () => {
-  if (typeof window === 'undefined') return;
-  localStorage.removeItem(AUTH_TOKEN_KEY);
-  localStorage.removeItem(REFRESH_TOKEN_KEY);
+  inMemoryAuthToken = null;
+  inMemoryRefreshToken = null;
 };
 
 export const isAuthenticated = () => {

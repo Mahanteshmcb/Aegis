@@ -4,7 +4,7 @@ import grpc
 import warnings
 
 from google.protobuf import empty_pb2 as google_dot_protobuf_dot_empty__pb2
-import sensors_pb2 as sensors__pb2
+from . import sensors_pb2 as sensors__pb2
 
 GRPC_GENERATED_VERSION = '1.80.0'
 GRPC_VERSION = grpc.__version__
@@ -501,6 +501,11 @@ class SensorManagementServiceStub(object):
                 request_serializer=sensors__pb2.SensorRegistration.SerializeToString,
                 response_deserializer=sensors__pb2.SensorRegistrationResponse.FromString,
                 _registered_method=True)
+        self.GetSensorHealth = channel.unary_unary(
+                '/aegis.sensors.SensorManagementService/GetSensorHealth',
+                request_serializer=sensors__pb2.SensorHealthRequest.SerializeToString,
+                response_deserializer=sensors__pb2.SensorHealth.FromString,
+                _registered_method=True)
         self.GetZoneSensors = channel.unary_unary(
                 '/aegis.sensors.SensorManagementService/GetZoneSensors',
                 request_serializer=sensors__pb2.GetZoneSensorsRequest.SerializeToString,
@@ -508,7 +513,7 @@ class SensorManagementServiceStub(object):
                 _registered_method=True)
         self.GetSensorNetworkHealth = channel.unary_unary(
                 '/aegis.sensors.SensorManagementService/GetSensorNetworkHealth',
-                request_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+                request_serializer=sensors__pb2.SensorNetworkHealthRequest.SerializeToString,
                 response_deserializer=sensors__pb2.SensorNetworkHealth.FromString,
                 _registered_method=True)
         self.BulkCalibrateSensors = channel.unary_unary(
@@ -529,6 +534,13 @@ class SensorManagementServiceServicer(object):
 
     def RegisterSensor(self, request, context):
         """Register a new sensor in the network
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetSensorHealth(self, request, context):
+        """Get health for one registered sensor by its stable device identity.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -570,6 +582,11 @@ def add_SensorManagementServiceServicer_to_server(servicer, server):
                     request_deserializer=sensors__pb2.SensorRegistration.FromString,
                     response_serializer=sensors__pb2.SensorRegistrationResponse.SerializeToString,
             ),
+            'GetSensorHealth': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetSensorHealth,
+                    request_deserializer=sensors__pb2.SensorHealthRequest.FromString,
+                    response_serializer=sensors__pb2.SensorHealth.SerializeToString,
+            ),
             'GetZoneSensors': grpc.unary_unary_rpc_method_handler(
                     servicer.GetZoneSensors,
                     request_deserializer=sensors__pb2.GetZoneSensorsRequest.FromString,
@@ -577,7 +594,7 @@ def add_SensorManagementServiceServicer_to_server(servicer, server):
             ),
             'GetSensorNetworkHealth': grpc.unary_unary_rpc_method_handler(
                     servicer.GetSensorNetworkHealth,
-                    request_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+                    request_deserializer=sensors__pb2.SensorNetworkHealthRequest.FromString,
                     response_serializer=sensors__pb2.SensorNetworkHealth.SerializeToString,
             ),
             'BulkCalibrateSensors': grpc.unary_unary_rpc_method_handler(
@@ -630,6 +647,33 @@ class SensorManagementService(object):
             _registered_method=True)
 
     @staticmethod
+    def GetSensorHealth(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/aegis.sensors.SensorManagementService/GetSensorHealth',
+            sensors__pb2.SensorHealthRequest.SerializeToString,
+            sensors__pb2.SensorHealth.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
     def GetZoneSensors(request,
             target,
             options=(),
@@ -671,7 +715,7 @@ class SensorManagementService(object):
             request,
             target,
             '/aegis.sensors.SensorManagementService/GetSensorNetworkHealth',
-            google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+            sensors__pb2.SensorNetworkHealthRequest.SerializeToString,
             sensors__pb2.SensorNetworkHealth.FromString,
             options,
             channel_credentials,

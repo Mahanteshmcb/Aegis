@@ -7,10 +7,27 @@ The AegisAudit contract is a production-grade, immutable audit logging system de
 
 **Contract Details:**
 - **Language:** Solidity 0.8.19
-- **Network:** Ethereum-compatible blockchains (Hardhat, Sepolia, mainnet-ready)
+- **Configured networks:** local Hardhat/localhost/private development networks and Sepolia configuration
 - **Total Functions:** 40+
 - **Contract Size:** 550+ lines of code
 - **Test Coverage:** 31 tests passing, 79.84% statement coverage
+
+### Deployment and data scope
+
+The current deployment contains one contract, `AegisAudit`, on the selected
+Ethereum-compatible network. The Hardhat configuration lists multiple network
+profiles, but the backend connects to one RPC URL and one contract address per
+runtime configuration; it is not a multi-chain indexer. A deployment JSON file
+records that contract's address on one chain.
+
+The contract anchors audit records and their data hashes. It is not the source
+of truth for scene geometry, device inventory, live state, or telemetry history.
+Those operational records remain in the tenant-scoped application database.
+Large, frequently changing, or sensitive sensor/media payloads should not be
+copied wholesale onto a public or local EVM chain. A future on-chain asset
+registry would need a separate data model, privacy and retention policy,
+tenant-identity design, and migration plan; it is not implied by deploying
+`AegisAudit`.
 
 ---
 

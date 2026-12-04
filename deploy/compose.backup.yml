@@ -1,0 +1,54 @@
+# Load after the base Compose file to run the optional one-shot backup job.
+services:
+  backend:
+    environment:
+      AEGIS_BACKUP_HEARTBEAT_PATH: /run/aegis-backup/.aegis-backup-last-success
+    volumes:
+      - type: bind
+        source: "${AEGIS_PILOT_HEARTBEAT_DIR:?Set the dedicated backup heartbeat directory}"
+        target: /run/aegis-backup
+        read_only: true
+        bind:
+          create_host_path: false
+  backup:
+    profiles: [backup]
+    build:
+      context: .
+      dockerfile: deploy/backup/Dockerfile
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      PGSERVICE: aegis-backup
+      PGSERVICEFILE: /run/aegis-backup-config/pg_service.conf
+      PGPASSFILE: /run/aegis-backup-config/pgpass
+      PGCONNECT_TIMEOUT: "5"
+      AEGIS_BACKUP_HEARTBEAT_PATH: /run/aegis-backup/.aegis-backup-last-success
+    command:
+      - /var/backups/aegis
+      - /run/aegis-backup-config/recipient.pem
+      - --retention-days
+      - "${AEGIS_BACKUP_RETENTION_DAYS:?Set the local backup retention period in days}"
+    volumes:
+      - type: bind
+        source: "${AEGIS_LOCAL_BACKUP_DIR:?Set the provisioned archive directory}"
+        target: /var/backups/aegis
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${AEGIS_LOCAL_BACKUP_CONFIG_DIR:?Set the protected backup configuration directory}"
+        target: /run/aegis-backup-config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${AEGIS_PILOT_HEARTBEAT_DIR:?Set the dedicated backup heartbeat directory}"
+        target: /run/aegis-backup
+        bind:
+          create_host_path: false
+    networks:
+      - aegis-network

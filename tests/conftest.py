@@ -1,9 +1,33 @@
+import atexit
+import os
+from pathlib import Path
+import tempfile
+
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+# Some modules import the engine during collection, before fixtures can replace
+# it. Keep those imports away from the application's configured database.
+_collection_db_dir = tempfile.TemporaryDirectory(
+    prefix="aegis-pytest-db-", ignore_cleanup_errors=True
+)
+_collection_db_path = Path(_collection_db_dir.name) / "collection.sqlite3"
+_collection_db_url = f"sqlite:///{_collection_db_path.as_posix()}"
+os.environ["DATABASE_URL"] = _collection_db_url
+os.environ["ENVIRONMENT"] = "test"
+os.environ["DEBUG"] = "false"
+os.environ["PYTEST_RUNNING"] = "1"
+
 import backend.database as database
+
+if database.settings.database_url != _collection_db_url:
+    raise RuntimeError("Aegis loaded its database before pytest installed the disposable URL")
+
+database.settings.physical_control_enabled = False
+database.settings.arduino_gateway_enabled = False
+atexit.register(database.engine.dispose)
 
 
 @pytest.fixture(scope='session', autouse=True)
@@ -52,14 +76,7 @@ Aegis Backend - Pytest Configuration & Fixtures
 Global pytest configuration and reusable fixtures.
 """
 
-import os
-# Signal to application code that pytest is running so background daemons can be skipped
-os.environ.setdefault("PYTEST_RUNNING", "1")
-
-import pytest
-import os
 import time
-import tempfile
 import asyncio
 from datetime import datetime
 from unittest.mock import MagicMock, patch
@@ -202,7 +219,7 @@ def client(test_db, monkeypatch):
             return MockUser(id=1, email="admin@aegis.com", tenant_id=1, role="admin")
 
         try:
-            from jose import jwt as _jwt
+            import jwt as _jwt
             from backend.config import settings as _settings
             payload = _jwt.decode(token, _settings.jwt_secret_key, algorithms=[_settings.jwt_algorithm])
             sub = payload.get("sub")
@@ -284,16 +301,46 @@ def create_operator_user(db, email, tenant_id):
 
 
 def get_token_for_user(user):
-    """Generate a JWT token for a test user."""
+    """Generate and persist a test access token for a database-backed user."""
+    import hashlib
     from datetime import timedelta
-    from jose import jwt
+    from uuid import uuid4
+
+    import jwt
     from backend.config import settings
-    
+    from backend.models_db import Session as TokenSession
+    from sqlalchemy.orm import object_session
+
+    family_id = str(uuid4())
+    expires_at = datetime.utcnow() + timedelta(minutes=15)
     token = jwt.encode(
-        {"sub": user.email, "user_id": user.id, "tenant_id": user.tenant_id, "role": user.role},
+        {
+            "sub": user.email,
+            "user_id": user.id,
+            "tenant_id": user.tenant_id,
+            "role": user.role,
+            "token_use": "access",
+            "sid": family_id,
+            "jti": str(uuid4()),
+            "exp": expires_at,
+        },
         settings.jwt_secret_key,
-        algorithm=settings.jwt_algorithm
+        algorithm=settings.jwt_algorithm,
     )
+    db = object_session(user)
+    if db is not None:
+        db.add(
+            TokenSession(
+                tenant_id=user.tenant_id,
+                user_id=user.id,
+                token_hash=hashlib.sha256(token.encode()).hexdigest(),
+                token_type="access",
+                family_id=family_id,
+                expires_at=expires_at,
+                revoked=False,
+            )
+        )
+        db.commit()
     return token
 
 
@@ -321,11 +368,13 @@ def pytest_configure(config):
     )
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture()
 def event_loop():
-    """Create an asyncio event loop for the test session to support async fixtures/plugins."""
+    """Provide an isolated loop so sync tests cannot unset later async tests' loop."""
     loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
     try:
         yield loop
     finally:
         loop.close()
+        asyncio.set_event_loop(None)

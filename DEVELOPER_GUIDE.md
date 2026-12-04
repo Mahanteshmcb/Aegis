@@ -2,7 +2,9 @@
 
 ## Project Roadmaps
 
-- [Current prioritized execution plan](plan.md) — current progress and remaining work; deployment is the final phase.
+- [V1 completion record](plan.md) — verified local, simulation-only workstation scope and its limits.
+- [V2 product and software plan](plan_v2.md) — proposed customer discovery and interactive workflow improvements.
+- [Deferred future work](plan_future.md) — open deployment, external acceptance, and hardware gates.
 - [Original project roadmap](Roadmap.md) — historical day-based scope and completed-phase context.
 
 ## Quick Start (5 Minutes)
@@ -39,6 +41,10 @@ npm run dev
 - **URL:** http://localhost:3000 (or the port shown in terminal)
 - **Email:** `admin@aegis.com`
 - **Password:** `admin1234`
+
+These credentials are for the local development demo only. Production startup
+requires an explicitly configured first administrator and never resets an
+existing administrator's password.
 
 ### 5. Access Points
 
@@ -79,7 +85,7 @@ python -m pip install -r backend\requirements.txt
 python -m alembic -c backend\alembic.ini upgrade head
 ```
 
-This installs Alembic (required by the migration command) and applies the structured-audit and tenant-role/spatial/history revisions, including the legacy zone-default backfill. The digital-twin simulator persists one snapshot per tick and includes a discrete soil-moisture water-balance model. The model defaults to 0.2 percentage points of drainage and 3.0 percentage points of infiltration per minute per unit flow; it advances in one-second simulation steps, couples only online irrigation actuators in the same tenant and zone, and clamps readings to the sensor profile. Override these assumptions in a sensor's `state.simulation_model` (`drainage_rate_per_minute`, `infiltration_rate_per_minute`) and an actuator's `state.flow` or `state.flow_rate`. These are demo defaults, not calibrated site parameters. The runtime is not a general-purpose physics solver and does not yet model thermal, rigid-body, or structural dynamics.
+This installs Alembic (required by the migration command) and applies the structured-audit, tenant-role/spatial/history, device-position provenance, and user-owned scene-view bookmark revisions, including the legacy zone-default backfill. Scene bookmarks persist per user and tenant; they store view settings, not live device state. The digital-twin simulator persists one snapshot per tick and includes a discrete soil-moisture water-balance model. The model defaults to 0.2 percentage points of drainage and 3.0 percentage points of infiltration per minute per unit flow; it advances in one-second simulation steps, couples only online irrigation actuators in the same tenant and zone, and clamps readings to the sensor profile. Override these assumptions in a sensor's `state.simulation_model` (`drainage_rate_per_minute`, `infiltration_rate_per_minute`) and an actuator's `state.flow` or `state.flow_rate`. These are demo defaults, not calibrated site parameters. The runtime is not a general-purpose physics solver and does not yet model thermal, rigid-body, or structural dynamics.
 
 Hardware-style samples submitted through `/api/v1/sensors/data` are mapped to a tenant-owned digital-twin sensor, stored as canonical digital-twin telemetry, and published as `digital_twin:device_update` events. The first sample disables synthetic simulation for that device; legacy `sensor_data` rows remain for existing analytics consumers. This is a software ingestion path, not proof of protocol-adapter or physical-hardware readiness.
 
@@ -597,7 +603,21 @@ DATABASE_URL=sqlite:///./aegis.db  # Database connection
 JWT_SECRET_KEY=your-secret  # JWT signing key
 VRYNDARA_HOST=localhost     # Vryndara kernel host
 VRYNDARA_PORT=50051         # Vryndara kernel port
+GRPC_ROOT_CERTIFICATES=     # CA file for remote gRPC (required off loopback)
+GRPC_CLIENT_CERTIFICATE=    # Aegis client certificate file for remote gRPC
+GRPC_CLIENT_PRIVATE_KEY=    # Aegis client private key file for remote gRPC
 ```
+
+The Aegis Compose configuration defaults to `host.docker.internal:50051`; it
+does not start a Vryndara service. Run the Vryndara kernel separately and set
+its `VRYNDARA_GRPC_HOST` and `VRYNDARA_GRPC_PORT`. Loopback binds may use
+plaintext for local development. Any non-loopback Vryndara bind requires
+`GRPC_SERVER_CERTIFICATE`, `GRPC_SERVER_PRIVATE_KEY`, and `GRPC_CLIENT_CA`;
+the Aegis client must trust that CA and present a certificate signed by the
+configured client CA. Keep certificate material outside source control.
+Transport mTLS does not authorize an agent for a tenant; do not treat a remote
+Vryndara connection as production-ready until its certificate/agent-to-tenant
+authorization policy is deployed and verified.
 
 ### Frontend (`.env.local`)
 

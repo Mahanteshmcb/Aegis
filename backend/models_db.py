@@ -3,7 +3,19 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, JSON, Float, Text, Boolean, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    JSON,
+    String,
+    Text,
+    UniqueConstraint,
+)
 from sqlalchemy.orm import relationship
 
 from backend.database import Base, Zone
@@ -117,12 +129,25 @@ class Session(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     token_hash = Column(String(255), nullable=False, index=True)
     token_type = Column(String(50), default="access")
+    family_id = Column(String(36), nullable=True, index=True)
     expires_at = Column(DateTime, nullable=True)
     revoked = Column(Boolean, default=False)
     created_at = Column(DateTime, default=datetime.utcnow)
 
     tenant = relationship("Tenant", backref="sessions")
     user = relationship("User", backref="sessions")
+
+
+class AuthRateLimitBucket(Base):
+    __tablename__ = "auth_rate_limit_buckets"
+    __table_args__ = (
+        CheckConstraint("attempt_count >= 0", name="ck_auth_rate_limit_attempt_count"),
+    )
+
+    bucket_key = Column(String(64), primary_key=True)
+    window_started_at = Column(DateTime, nullable=False)
+    reset_at = Column(DateTime, nullable=False, index=True)
+    attempt_count = Column(Integer, nullable=False)
 
 
 class ScheduledRoboticTask(Base):
@@ -140,6 +165,7 @@ class ScheduledRoboticTask(Base):
     task_metadata = Column("metadata", JSON, default=dict)
     timeout_seconds = Column(Integer, default=60)
     status = Column(String(50), default="pending")
+    operator_confirmed = Column(Boolean, nullable=False, default=False, server_default="0")
     conflict_reason = Column(String(255), nullable=True)
     enqueue_time = Column(DateTime, default=datetime.utcnow, nullable=False)
     assigned_time = Column(DateTime, nullable=True)

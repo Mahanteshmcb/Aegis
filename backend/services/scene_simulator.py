@@ -81,7 +81,7 @@ async def scene_entity_mover():
                         "state": ent.state or {},
                     }
                     try:
-                        await scene_service.broadcast_entity_update(payload)
+                        await scene_service.broadcast_entity_update(payload, ent.tenant_id)
                     except Exception:
                         logger.exception("Failed to broadcast moved entity")
             except Exception:

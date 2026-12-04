@@ -1,10 +1,8 @@
 from types import SimpleNamespace
 
-from jose import jwt
 import pytest
 from fastapi import HTTPException
 
-from backend.config import settings
 from backend.database import Zone
 from backend.dependencies import get_current_user, has_permission
 from backend.models.digital_twin import DigitalTwinDevice
@@ -13,6 +11,7 @@ from backend.main import app
 from backend.dependencies import get_current_user as current_user_dependency
 from backend.routers.digital_twin import _validate_zone_ownership
 from backend.routers.zones import ZoneResponse
+from tests.conftest import get_token_for_user
 
 
 def test_custom_role_permissions_are_resolved_for_the_role_tenant(test_db):
@@ -31,7 +30,7 @@ def test_custom_role_permissions_are_resolved_for_the_role_tenant(test_db):
     )
     db.add_all([role, user])
     db.commit()
-    token = jwt.encode({"sub": str(user.id), "tenant_id": 1}, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
+    token = get_token_for_user(user)
 
     resolved = get_current_user(token=token, db=db)
 

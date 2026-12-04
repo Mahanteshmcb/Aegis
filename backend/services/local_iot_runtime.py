@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
@@ -59,6 +59,8 @@ class LocalIotRuntime:
                 "state": current.get("state", {}),
                 "metadata": {**current.get("metadata", {}), **metadata},
                 "last_updated": self._stamp(),
+                "last_telemetry_at": current.get("last_telemetry_at"),
+                "last_command_at": current.get("last_command_at"),
             }
             self.registry[device_id] = device
             if zone_id is not None:
@@ -91,6 +93,7 @@ class LocalIotRuntime:
         *,
         device_id: str,
         command: str,
+        command_id: Optional[str] = None,
         parameters: Optional[Dict[str, Any]] = None,
         zone_id: Optional[int] = None,
         created_by: str = "system",
@@ -101,8 +104,10 @@ class LocalIotRuntime:
                 "device_id": device_id,
                 "zone_id": zone_id,
                 "command": command,
+                "command_id": command_id,
                 "parameters": parameters or {},
                 "status": "queued",
+                "execution_source": "simulation",
                 "created_by": created_by,
                 "created_at": self._stamp(),
             }
@@ -113,12 +118,30 @@ class LocalIotRuntime:
                     "last_command": command,
                     "last_command_parameters": parameters or {},
                     "last_command_at": record["created_at"],
+                    "execution_source": "simulation",
                 }
                 self.registry[device_id]["last_updated"] = record["created_at"]
-            self._log_event("command_queued", device_id=device_id, zone_id=zone_id, payload={"command": command, "parameters": parameters or {}})
+            self._log_event(
+                "command_queued",
+                device_id=device_id,
+                zone_id=zone_id,
+                payload={
+                    "command_id": command_id,
+                    "command": command,
+                    "parameters": parameters or {},
+                },
+            )
             return record
 
-    def execute_command(self, *, device_id: str, command: str, parameters: Optional[Dict[str, Any]] = None, actor: str = "operator") -> Dict[str, Any]:
+    def execute_command(
+        self,
+        *,
+        device_id: str,
+        command: str,
+        command_id: Optional[str] = None,
+        parameters: Optional[Dict[str, Any]] = None,
+        actor: str = "operator",
+    ) -> Dict[str, Any]:
         with self._lock:
             if device_id not in self.registry:
                 raise KeyError(f"Device {device_id} is not registered locally")
@@ -129,16 +152,50 @@ class LocalIotRuntime:
                 "last_command_parameters": parameters or {},
                 "last_command_at": self._stamp(),
                 "last_actor": actor,
+                "execution_source": "simulation",
             }
-            device["status"] = "online"
             device["last_updated"] = self._stamp()
             for item in reversed(self.command_queue):
                 if item["device_id"] == device_id and item["status"] == "queued":
                     item["status"] = "executed"
                     item["executed_at"] = device["last_updated"]
                     break
-            self._log_event("command_executed", device_id=device_id, zone_id=device.get("zone_id"), payload={"command": command, "parameters": parameters or {}})
+            self._log_event(
+                "command_executed",
+                device_id=device_id,
+                zone_id=device.get("zone_id"),
+                payload={
+                    "command": command,
+                    "command_id": command_id,
+                    "parameters": parameters or {},
+                    "execution_source": "simulation",
+                },
+            )
             return device
+
+    def reserve_command_slot(self, device_id: str, now: Optional[datetime] = None) -> bool:
+        if not device_id:
+            return False
+        current_time = now or datetime.utcnow()
+        with self._lock:
+            device = self.registry.get(device_id)
+            if device is None:
+                return False
+            last_command = device.get("last_command_at")
+            if isinstance(last_command, str):
+                try:
+                    last_command = datetime.fromisoformat(last_command)
+                except ValueError:
+                    return False
+            if isinstance(last_command, datetime):
+                if last_command.tzinfo is not None:
+                    current = current_time.replace(tzinfo=last_command.tzinfo)
+                else:
+                    current = current_time.replace(tzinfo=None)
+                if current - last_command < timedelta(seconds=1):
+                    return False
+            device["last_command_at"] = current_time.isoformat()
+            return True
 
     def record_telemetry(
         self,
@@ -162,6 +219,7 @@ class LocalIotRuntime:
                 "timestamp": self._stamp(),
             }
             device["telemetry"] = telemetry
+            device["last_telemetry_at"] = telemetry["timestamp"]
             state = device.get("state", {})
             state.update({
                 "last_value": value,

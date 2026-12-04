@@ -128,6 +128,7 @@ def create_scheduled_task(db: Session, scheduled_task: schemas.ScheduledTaskCrea
         task_metadata=scheduled_task.metadata or {},
         timeout_seconds=scheduled_task.timeout_seconds,
         status=scheduled_task.status,
+        operator_confirmed=scheduled_task.operator_confirmed,
         conflict_reason=scheduled_task.conflict_reason,
         enqueue_time=scheduled_task.enqueue_time or datetime.utcnow(),
     )
@@ -368,12 +369,21 @@ def delete_user(db: Session, user_id: int) -> bool:
 
 
 # --- Session management CRUD ---
-def create_session(db: Session, tenant_id: int, user_id: int, token_hash: str, token_type: str = "access", expires_at: datetime | None = None) -> models.Session:
+def create_session(
+    db: Session,
+    tenant_id: int,
+    user_id: int,
+    token_hash: str,
+    token_type: str = "access",
+    expires_at: datetime | None = None,
+    family_id: str | None = None,
+) -> models.Session:
     session = models.Session(
         tenant_id=tenant_id,
         user_id=user_id,
         token_hash=token_hash,
         token_type=token_type,
+        family_id=family_id,
         expires_at=expires_at,
     )
     db.add(session)
@@ -390,7 +400,13 @@ def revoke_session(db: Session, session_id: int, tenant_id: int) -> bool:
     s = db.query(models.Session).filter(models.Session.id == session_id, models.Session.tenant_id == tenant_id).first()
     if not s:
         return False
-    s.revoked = True
+    if s.family_id:
+        db.query(models.Session).filter(
+            models.Session.tenant_id == tenant_id,
+            models.Session.family_id == s.family_id,
+        ).update({models.Session.revoked: True}, synchronize_session=False)
+    else:
+        s.revoked = True
     db.commit()
     return True
 

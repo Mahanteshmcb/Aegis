@@ -1,0 +1,84 @@
+syntax = "proto3";
+
+package aegis.device.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
+
+// Canonical service-boundary identity. tenant_id in a payload is a scope claim,
+// not authentication; gateways must derive authorization from transport identity.
+message DeviceIdentity {
+  string device_id = 1;
+  uint64 tenant_id = 2;
+  optional uint64 zone_id = 3;
+  string kind = 4;
+  string device_type = 5;
+}
+
+enum TimestampSource {
+  TIMESTAMP_SOURCE_UNSPECIFIED = 0;
+  DEVICE_REPORTED = 1;
+  GATEWAY_RECEIVED = 2;
+}
+
+message TelemetryEnvelope {
+  uint32 schema_version = 1;
+  DeviceIdentity device = 2;
+  string metric = 3;
+  double value = 4;
+  string unit = 5;
+  google.protobuf.Timestamp observed_at = 6;
+  TimestampSource timestamp_source = 7;
+  string correlation_id = 8;
+  string trace_id = 9;
+  map<string, string> attributes = 10;
+}
+
+message CommandEnvelope {
+  uint32 schema_version = 1;
+  DeviceIdentity device = 2;
+  string command_id = 3;
+  string idempotency_key = 4;
+  string command = 5;
+  google.protobuf.Struct parameters = 6;
+  google.protobuf.Timestamp issued_at = 7;
+  string correlation_id = 8;
+  string trace_id = 9;
+}
+
+enum CommandErrorCode {
+  COMMAND_ERROR_UNSPECIFIED = 0;
+  COMMAND_ERROR_UNAUTHORIZED = 1;
+  COMMAND_ERROR_INVALID = 2;
+  COMMAND_ERROR_UNAVAILABLE = 3;
+  COMMAND_ERROR_INTERLOCKED = 4;
+  COMMAND_ERROR_TIMEOUT = 5;
+  COMMAND_ERROR_FAILED = 6;
+}
+
+message CommandAcknowledgement {
+  uint32 schema_version = 1;
+  string command_id = 2;
+  string device_id = 3;
+  bool accepted = 4;
+  bool confirmed = 5;
+  google.protobuf.Timestamp acknowledged_at = 6;
+  string state = 7;
+  CommandErrorCode error_code = 8;
+  string message = 9;
+  string correlation_id = 10;
+  string trace_id = 11;
+}
+
+message TelemetrySubscription {
+  DeviceIdentity device = 1;
+  repeated string metrics = 2;
+}
+
+message Empty {}
+
+service DeviceGateway {
+  rpc PublishTelemetry(stream TelemetryEnvelope) returns (Empty);
+  rpc StreamTelemetry(TelemetrySubscription) returns (stream TelemetryEnvelope);
+  rpc ExecuteCommand(CommandEnvelope) returns (CommandAcknowledgement);
+}

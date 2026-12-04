@@ -9,6 +9,8 @@ import logging
 from sqlalchemy.orm import Session
 
 from backend.dependencies import get_current_user, get_db, require_permission
+from backend.config import settings
+from backend.grpc_security import grpc_tls_settings_from_config
 from backend.audit_utils import record_actor_audit_event
 from backend.blockchain_connector import get_blockchain_connector
 from ai.orchestrator import (
@@ -81,12 +83,26 @@ async def initialize_engine(
     try:
         # Initialize connectors if not already done
         if not _vryndara_connector:
-            _vryndara_connector = VryndaraConnector()
-            await _vryndara_connector.connect()
+            _vryndara_connector = VryndaraConnector(
+                kernel_address=f"{settings.vryndara_host}:{settings.vryndara_port}",
+                fallback_mode=settings.vryndara_fallback_enabled,
+                timeout=settings.vryndara_timeout,
+                tls=grpc_tls_settings_from_config(settings),
+            )
 
         if not _robotics_connector:
-            _robotics_connector = RoboticsConnector()
-            await _robotics_connector.initialize()
+            _robotics_connector = RoboticsConnector(
+                host=settings.robotics_host,
+                port=settings.robotics_port,
+                timeout=settings.robotics_timeout,
+                fallback_mode=settings.robotics_fallback_enabled,
+                max_workers=settings.grpc_max_workers,
+                keepalive_time_ms=settings.grpc_keepalive_time_ms,
+                keepalive_timeout_ms=settings.grpc_keepalive_timeout_ms,
+                max_concurrent_streams=settings.grpc_max_concurrent_streams,
+                compression_enabled=settings.grpc_compression_enabled,
+                tls=grpc_tls_settings_from_config(settings),
+            )
 
         # Convert Pydantic models to dicts for the engine
         configs_dict = []

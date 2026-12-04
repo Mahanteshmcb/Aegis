@@ -12,6 +12,8 @@ import json
 
 import grpc
 from google.protobuf import timestamp_pb2, empty_pb2
+from backend.config import settings
+from backend.grpc_security import GrpcTlsSettings, bind_grpc_server, grpc_tls_settings_from_config
 
 from ai.protos.sensors_pb2 import (
     SensorLocation, Coordinate3D, SensorHealth, SensorStatus,
@@ -20,7 +22,9 @@ from ai.protos.sensors_pb2 import (
     StreamAcousticDataRequest, AcousticData, AcousticDetection, PestType,
     AcousticEnvironment, PestActivityStatus, PestActivityLevel, PestAlert,
     SensorRegistration, SensorType, SensorCapabilities, SensorRegistrationResponse,
+    SensorHealthRequest,
     GetZoneSensorsRequest, ZoneSensorsResponse, SensorInfo, SensorNetworkHealth,
+    SensorNetworkHealthRequest,
     SensorHealthIssue, BulkCalibrationRequest, BulkCalibrationResponse,
     CalibrationResult, EmergencyShutdownRequest, CalibrationRequest,
     CalibrationResponse, CalibrationType, PestScanRequest, PestScanResponse,
@@ -43,8 +47,8 @@ class MockMycelialProbeService(MycelialProbeServiceServicer):
         self.active_sensors: Dict[str, Dict] = {}
         self.mycelial_data_history: Dict[str, List] = {}
 
-    def StreamMycelialData(self, request: StreamMycelialDataRequest,
-                                context):
+    async def StreamMycelialData(self, request: StreamMycelialDataRequest,
+                                 context):
         """Stream real-time mycelial data."""
         sensor_id = f"myco_{request.location.zone_id}_{request.location.position.x}_{request.location.position.y}"
 
@@ -53,7 +57,7 @@ class MockMycelialProbeService(MycelialProbeServiceServicer):
         try:
             count = 0
             while count < 10:  # Stream 10 messages
-                time.sleep(request.sampling_interval_ms / 1000.0)
+                await asyncio.sleep(request.sampling_interval_ms / 1000.0)
 
                 # Generate mock mycelial readings
                 readings = []
@@ -203,8 +207,8 @@ class MockAcousticPestMonitorService(AcousticPestMonitorServiceServicer):
         self.active_scans: Dict[str, Dict] = {}
         self.recognition_engine = AcousticPestRecognitionEngine()
 
-    def StreamAcousticData(self, request: StreamAcousticDataRequest,
-                                context):
+    async def StreamAcousticData(self, request: StreamAcousticDataRequest,
+                                 context):
         """Stream real-time acoustic pest detection data."""
         sensor_id = f"acoustic_{request.location.zone_id}_{request.location.position.x}_{request.location.position.y}"
 
@@ -213,7 +217,7 @@ class MockAcousticPestMonitorService(AcousticPestMonitorServiceServicer):
         try:
             count = 0
             while count < 10:  # Stream 10 messages
-                time.sleep(request.sampling_interval_ms / 1000.0)
+                await asyncio.sleep(request.sampling_interval_ms / 1000.0)
 
                 # Generate mock acoustic detections using the recognition engine
                 detections = []
@@ -390,7 +394,7 @@ class MockSensorManagementService(SensorManagementServiceServicer):
     """Mock implementation of sensor management service for testing."""
 
     def __init__(self):
-        self.registered_sensors: Dict[str, SensorInfo] = {}
+        self.registered_sensors: Dict[tuple[int, str], SensorInfo] = {}
         self.network_health = SensorNetworkHealth(
             total_sensors=0,
             active_sensors=0,
@@ -405,12 +409,31 @@ class MockSensorManagementService(SensorManagementServiceServicer):
     def RegisterSensor(self, request: SensorRegistration, context) -> SensorRegistrationResponse:
         """Register a new sensor in the network."""
         logger.info(f"Registering sensor {request.sensor_id} of type {request.sensor_type}")
+        if request.schema_version not in {0, 1}:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unsupported sensor registration schema version")
+        if request.schema_version == 1 and (
+            not request.sensor_id or not request.correlation_id or not request.trace_id
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Version 1 registration requires identity metadata")
+        if (
+            request.location.tenant_id != request.tenant_id
+            or request.location.device_id not in {"", request.sensor_id}
+            or request.location.schema_version not in {0, 1}
+            or (
+                request.schema_version == 1
+                and request.location.schema_version != 1
+            )
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Sensor identity metadata is inconsistent")
 
         # Create sensor info
         sensor_info = SensorInfo(
             sensor_id=request.sensor_id,
             sensor_type=request.sensor_type,
             location=request.location,
+            schema_version=1,
+            tenant_id=request.tenant_id,
+            correlation_id=request.correlation_id,
             health=SensorHealth(
                 sensor_id=request.sensor_id,
                 status=SensorStatus.SENSOR_ACTIVE,
@@ -427,9 +450,19 @@ class MockSensorManagementService(SensorManagementServiceServicer):
         sensor_info.health.last_reading.FromDatetime(datetime.now())
         sensor_info.last_communication.FromDatetime(datetime.now())
 
-        self.registered_sensors[request.sensor_id] = sensor_info
-        self.network_health.total_sensors += 1
-        self.network_health.active_sensors += 1
+        sensor_info.health.schema_version = 1
+        sensor_info.health.tenant_id = request.tenant_id
+        sensor_info.health.zone_id = request.location.zone_id
+        sensor_info.health.correlation_id = request.correlation_id
+        sensor_info.health.trace_id = request.trace_id
+        sensor_info.schema_version = 1
+        sensor_info.trace_id = request.trace_id
+        sensor_key = (request.tenant_id, request.sensor_id)
+        is_new_sensor = sensor_key not in self.registered_sensors
+        self.registered_sensors[sensor_key] = sensor_info
+        if is_new_sensor:
+            self.network_health.total_sensors += 1
+            self.network_health.active_sensors += 1
 
         response = SensorRegistrationResponse(
             registered=True,
@@ -439,16 +472,46 @@ class MockSensorManagementService(SensorManagementServiceServicer):
                 "Sensor registered successfully",
                 "Calibration recommended within 24 hours",
                 "Monitor battery levels regularly"
-            ]
+            ],
+            schema_version=1,
+            tenant_id=request.tenant_id,
+            correlation_id=request.correlation_id,
+            trace_id=request.trace_id,
         )
 
         return response
 
+    def GetSensorHealth(self, request: SensorHealthRequest, context) -> SensorHealth:
+        if request.schema_version != 1:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                "Unsupported sensor health schema version",
+            )
+        if not request.correlation_id or not request.trace_id:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Version 1 health requests require correlation metadata")
+        sensor_info = self.registered_sensors.get((request.tenant_id, request.sensor_id))
+        if sensor_info is None:
+            context.abort(grpc.StatusCode.NOT_FOUND, "Sensor is not registered")
+        if request.zone_id and sensor_info.location.zone_id != request.zone_id:
+            context.abort(grpc.StatusCode.PERMISSION_DENIED, "Sensor is not authorized for this zone")
+        health = SensorHealth()
+        health.CopyFrom(sensor_info.health)
+        health.correlation_id = request.correlation_id
+        health.trace_id = request.trace_id
+        return health
+
     def GetZoneSensors(self, request: GetZoneSensorsRequest, context) -> ZoneSensorsResponse:
         """Get all sensors in a zone."""
+        if request.schema_version not in {0, 1}:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unsupported zone sensor schema version")
+        if request.schema_version == 1 and (
+            not request.correlation_id or not request.trace_id
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Version 1 zone requests require correlation metadata")
         zone_sensors = [
             sensor for sensor in self.registered_sensors.values()
-            if sensor.location.zone_id == request.zone_id and
+            if sensor.tenant_id == request.tenant_id and
+            sensor.location.zone_id == request.zone_id and
             (not request.sensor_types or sensor.sensor_type in request.sensor_types)
         ]
 
@@ -456,30 +519,48 @@ class MockSensorManagementService(SensorManagementServiceServicer):
             zone_id=request.zone_id,
             sensors=zone_sensors,
             total_sensor_count=len(zone_sensors),
-            last_updated=timestamp_pb2.Timestamp()
+            last_updated=timestamp_pb2.Timestamp(),
+            schema_version=1,
+            tenant_id=request.tenant_id,
+            correlation_id=request.correlation_id,
+            trace_id=request.trace_id,
         )
         response.last_updated.FromDatetime(datetime.now())
 
         return response
 
-    def GetSensorNetworkHealth(self, request: empty_pb2.Empty, context) -> SensorNetworkHealth:
+    def GetSensorNetworkHealth(self, request: SensorNetworkHealthRequest, context) -> SensorNetworkHealth:
         """Get overall sensor network health."""
-        # Update health metrics
-        self.network_health.report_timestamp.FromDatetime(datetime.now())
-
-        # Generate some mock health issues occasionally
-        if random.random() < 0.1:  # 10% chance
-            issue = SensorHealthIssue(
-                sensor_id="mock_sensor_001",
-                issue_type="Low Battery",
-                severity=AlertSeverity.MEDIUM,
-                description="Battery level below 20%",
-                detected_at=timestamp_pb2.Timestamp()
-            )
-            issue.detected_at.FromDatetime(datetime.now())
-            self.network_health.health_issues.append(issue)
-
-        return self.network_health
+        if request.schema_version not in {0, 1}:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Unsupported sensor network health schema version")
+        if request.schema_version == 1 and (
+            not request.correlation_id or not request.trace_id
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "Version 1 health requests require correlation metadata")
+        sensors = [
+            sensor for (tenant_id, _sensor_id), sensor in self.registered_sensors.items()
+            if tenant_id == request.tenant_id
+        ]
+        active = sum(sensor.health.status == SensorStatus.SENSOR_ACTIVE for sensor in sensors)
+        battery_levels = [sensor.health.battery_level for sensor in sensors]
+        response = SensorNetworkHealth(
+            total_sensors=len(sensors),
+            active_sensors=active,
+            offline_sensors=len(sensors) - active,
+            error_sensors=0,
+            average_battery_level=(
+                sum(battery_levels) / len(battery_levels) if battery_levels else 0.0
+            ),
+            network_uptime_percent=self.network_health.network_uptime_percent,
+            health_issues=[],
+            schema_version=1,
+            tenant_id=request.tenant_id,
+            correlation_id=request.correlation_id,
+            trace_id=request.trace_id,
+            report_timestamp=timestamp_pb2.Timestamp(),
+        )
+        response.report_timestamp.FromDatetime(datetime.now())
+        return response
 
     def BulkCalibrateSensors(self, request: BulkCalibrationRequest, context) -> BulkCalibrationResponse:
         """Bulk calibrate multiple sensors."""
@@ -519,8 +600,12 @@ class MockSensorManagementService(SensorManagementServiceServicer):
         return empty_pb2.Empty()
 
 
-async def serve_sensor_services(host: str = "localhost", port: int = 50052):
-    """Start the sensor services gRPC server."""
+def create_sensor_server(
+    host: str = "localhost",
+    port: int = 50052,
+    tls: GrpcTlsSettings | None = None,
+):
+    """Create the local simulated sensor service with loopback or mTLS binding."""
     server = grpc.aio.server()
 
     # Add services
@@ -532,11 +617,25 @@ async def serve_sensor_services(host: str = "localhost", port: int = 50052):
     add_AcousticPestMonitorServiceServicer_to_server(acoustic_service, server)
     add_SensorManagementServiceServicer_to_server(management_service, server)
 
-    # Start server
-    server.add_insecure_port(f"{host}:{port}")
+    bound_port = bind_grpc_server(
+        server,
+        host,
+        port,
+        tls=tls or grpc_tls_settings_from_config(settings),
+    )
+    return server, bound_port
+
+
+async def serve_sensor_services(
+    host: str = "localhost",
+    port: int = 50052,
+    tls: GrpcTlsSettings | None = None,
+):
+    """Start and gracefully stop the simulated sensor service."""
+    server, bound_port = create_sensor_server(host, port, tls)
     await server.start()
 
-    logger.info(f"Aegis IoT Sensor Services started on {host}:{port}")
+    logger.info(f"Aegis simulated IoT Sensor Services started on {host}:{bound_port}")
     logger.info("Available services:")
     logger.info("  - MycelialProbeService")
     logger.info("  - AcousticPestMonitorService")
@@ -544,8 +643,8 @@ async def serve_sensor_services(host: str = "localhost", port: int = 50052):
 
     try:
         await server.wait_for_termination()
-    except KeyboardInterrupt:
-        logger.info("Shutting down sensor services...")
+    finally:
+        logger.info("Shutting down simulated sensor services...")
         await server.stop(5)
 
 

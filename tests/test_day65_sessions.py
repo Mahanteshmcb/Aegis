@@ -1,5 +1,6 @@
 from backend import crud, schemas
 from backend.crud import create_session
+from backend.models_db import Session as AuthSession
 BASE = "/api/v1"
 
 
@@ -38,5 +39,12 @@ def test_session_list_and_revoke(client, test_db):
     r3 = client.post(f"{BASE}/sessions/{sid}/revoke", headers=headers)
     assert r3.status_code == 200
     assert r3.json().get("message") == "Session revoked"
+    db.expire_all()
+    session_rows = db.query(AuthSession).filter_by(
+        tenant_id=tenant.id,
+        user_id=admin.id,
+    ).all()
+    assert session_rows
+    assert all(session.revoked for session in session_rows)
 
     db.close()

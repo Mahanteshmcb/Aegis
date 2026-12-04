@@ -6,6 +6,34 @@
 
 ---
 
+## Customer workstation bundle
+
+Build the cross-platform, simulation-only Compose ZIP from the repository root:
+
+```bash
+python scripts/build_customer_package.py
+```
+
+For Windows customers, build the optional convenience launcher first from
+Windows PowerShell 5.1; the package builder includes it when present:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_windows_launcher.ps1
+python .\scripts\build_customer_package.py
+```
+
+The output is `release/aegis-simulation-compose.zip` with a SHA-256 sidecar.
+This builds the current V1 workstation bundle (version 1.0.0) from the
+repository. It requires Docker Compose v2 and internet access for the first
+image build.
+It binds to loopback only, keeps physical outputs and media uploads disabled,
+and is not a signed native installer or a public production deployment. The
+optional `Aegis.exe` is a Windows launcher only; it does not replace Docker
+Desktop or embed the application services. Extract the ZIP into a user-owned
+directory and follow its included `README.md` for install and verification.
+
+---
+
 ## Quick Start (All Platforms)
 
 ```bash

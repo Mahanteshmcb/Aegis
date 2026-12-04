@@ -1,13 +1,13 @@
 """
 Safety API - rules management and emergency stop
 """
-from datetime import datetime
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
-from typing import Optional, List
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing import Optional, List, Literal
 from sqlalchemy.orm import Session
 
-from backend.dependencies import get_db, get_current_user
+from backend.dependencies import get_db, get_current_user, require_permission
 from backend.audit_utils import record_actor_audit_event
 from backend.blockchain_connector import get_blockchain_connector
 from backend.models.safety import (
@@ -19,6 +19,7 @@ from backend.models.safety import (
     SecurityPatrol,
     EvacuationProtocol,
 )
+from backend.services.safety_rules import simulate_safety_rule
 
 router = APIRouter(prefix="/api/v1/safety", tags=["safety"])
 
@@ -38,15 +39,90 @@ def _record_safety_action(db: Session, actor: dict, event_type: str, entity_type
 
 
 class RuleCreate(BaseModel):
-    name: str
-    sensor_type: str
-    metric: str
-    operator: str
+    name: str = Field(min_length=1, max_length=200)
+    sensor_type: str = Field(min_length=1, max_length=100)
+    metric: str = Field(min_length=1, max_length=100)
+    operator: Literal["gt", "gte", "lt", "lte", "eq", "neq"]
     threshold: float
     severity: Optional[str] = "warning"
+    source: Literal["sensor", "device"] = "sensor"
+    aggregation: Literal["latest", "average", "minimum", "maximum"] = "latest"
+    window_seconds: int = Field(default=0, ge=0, le=86400)
+    hysteresis: float = Field(default=0.0, ge=0)
+    action_type: Literal["block"] = "block"
+    cooldown_seconds: int = Field(default=0, ge=0, le=604800)
+    effective_at: datetime | None = None
+    expires_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def validate_rule_window(self):
+        if self.expires_at and self.effective_at:
+            effective = self.effective_at
+            expires = self.expires_at
+            if effective.tzinfo is None:
+                effective = effective.replace(tzinfo=timezone.utc)
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            if expires <= effective:
+                raise ValueError("expires_at must be later than effective_at")
+        return self
+
+
+class RuleUpdate(BaseModel):
+    expected_version: int = Field(ge=1)
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    sensor_type: str | None = Field(default=None, min_length=1, max_length=100)
+    metric: str | None = Field(default=None, min_length=1, max_length=100)
+    operator: Literal["gt", "gte", "lt", "lte", "eq", "neq"] | None = None
+    threshold: float | None = None
+    severity: str | None = None
+    source: Literal["sensor", "device"] | None = None
+    aggregation: Literal["latest", "average", "minimum", "maximum"] | None = None
+    window_seconds: int | None = Field(default=None, ge=0, le=86400)
+    hysteresis: float | None = Field(default=None, ge=0)
+    action_type: Literal["block"] | None = None
+    cooldown_seconds: int | None = Field(default=None, ge=0, le=604800)
+    effective_at: datetime | None = None
+    expires_at: datetime | None = None
+    enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_rule_window(self):
+        non_nullable_fields = {
+            "name", "sensor_type", "metric", "operator", "threshold", "source",
+            "aggregation", "window_seconds", "hysteresis", "action_type",
+            "cooldown_seconds",
+        }
+        for field in non_nullable_fields & self.model_fields_set:
+            if getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null")
+        effective = self.effective_at
+        expires = self.expires_at
+        if effective and expires:
+            effective = effective.replace(tzinfo=timezone.utc) if effective.tzinfo is None else effective
+            expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires
+            if expires <= effective:
+                raise ValueError("expires_at must be later than effective_at")
+        return self
+
+
+class RuleSample(BaseModel):
+    metric: str = Field(min_length=1, max_length=100)
+    value: float
+    sampled_at: datetime
+    sensor_type: str | None = None
+    input_reference: str | None = Field(default=None, max_length=255)
+
+
+class RuleSimulationRequest(BaseModel):
+    samples: List[RuleSample] = Field(max_length=1000)
+    now: datetime | None = None
+    previously_active: bool = False
 
 
 class RuleResp(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
     id: int
     name: str
     sensor_type: str
@@ -55,6 +131,16 @@ class RuleResp(BaseModel):
     threshold: float
     severity: str
     enabled: bool
+    source: str
+    aggregation: str
+    window_seconds: int
+    hysteresis: float
+    action_type: str
+    owner_user_id: int | None
+    version: int
+    cooldown_seconds: int
+    effective_at: datetime | None
+    expires_at: datetime | None
 
 
 class EstopRequest(BaseModel):
@@ -149,7 +235,11 @@ def _create_access_control_event(
 
 
 @router.post("/rules", response_model=RuleResp)
-def create_rule(payload: RuleCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+def create_rule(
+    payload: RuleCreate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("devices.manage")),
+):
     rule = SafetyRule(
         tenant_id=current_user["tenant_id"],
         name=payload.name,
@@ -159,6 +249,16 @@ def create_rule(payload: RuleCreate, db: Session = Depends(get_db), current_user
         threshold=payload.threshold,
         severity=payload.severity,
         enabled=True,
+        source=payload.source,
+        aggregation=payload.aggregation,
+        window_seconds=payload.window_seconds,
+        hysteresis=payload.hysteresis,
+        action_type=payload.action_type,
+        owner_user_id=current_user["id"],
+        version=1,
+        cooldown_seconds=payload.cooldown_seconds,
+        effective_at=payload.effective_at,
+        expires_at=payload.expires_at,
     )
     db.add(rule)
     db.commit()
@@ -172,6 +272,12 @@ def create_rule(payload: RuleCreate, db: Session = Depends(get_db), current_user
             "operator": rule.operator,
             "threshold": rule.threshold,
             "severity": rule.severity,
+            "source": rule.source,
+            "aggregation": rule.aggregation,
+            "window_seconds": rule.window_seconds,
+            "hysteresis": rule.hysteresis,
+            "action_type": rule.action_type,
+            "version": rule.version,
         },
     )
     return rule
@@ -179,8 +285,101 @@ def create_rule(payload: RuleCreate, db: Session = Depends(get_db), current_user
 
 @router.get("/rules", response_model=List[RuleResp])
 def list_rules(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
-    items = db.query(SafetyRule).filter(SafetyRule.tenant_id == current_user["tenant_id"]).all()
+    items = (
+        db.query(SafetyRule)
+        .filter(SafetyRule.tenant_id == current_user["tenant_id"])
+        .order_by(SafetyRule.id)
+        .all()
+    )
     return items
+
+
+@router.put("/rules/{rule_id}", response_model=RuleResp)
+def update_rule(
+    rule_id: int,
+    payload: RuleUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("devices.manage")),
+):
+    rule = db.query(SafetyRule).filter(
+        SafetyRule.id == rule_id,
+        SafetyRule.tenant_id == current_user["tenant_id"],
+    ).first()
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Safety rule not found")
+    updates = payload.model_dump(exclude_unset=True, exclude={"expected_version"})
+    effective = updates.get("effective_at", rule.effective_at)
+    expires = updates.get("expires_at", rule.expires_at)
+    if effective and expires:
+        effective = effective.replace(tzinfo=timezone.utc) if effective.tzinfo is None else effective
+        expires = expires.replace(tzinfo=timezone.utc) if expires.tzinfo is None else expires
+        if expires <= effective:
+            raise HTTPException(status_code=422, detail="expires_at must be later than effective_at")
+
+    updated = (
+        db.query(SafetyRule)
+        .filter(
+            SafetyRule.id == rule_id,
+            SafetyRule.tenant_id == current_user["tenant_id"],
+            SafetyRule.version == payload.expected_version,
+        )
+        .update(
+            {**updates, "version": SafetyRule.version + 1},
+            synchronize_session=False,
+        )
+    )
+    if updated != 1:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Safety rule version is stale")
+    db.commit()
+    rule = db.query(SafetyRule).filter(SafetyRule.id == rule_id).first()
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Safety rule not found")
+    db.refresh(rule)
+    audit_updates = {
+        field: value.isoformat() if isinstance(value, datetime) else value
+        for field, value in updates.items()
+    }
+    _record_safety_action(
+        db,
+        current_user,
+        "safety_rule_updated",
+        "safety_rule",
+        rule.id,
+        {"version": rule.version, "changes": audit_updates},
+    )
+    return rule
+
+
+@router.post("/rules/{rule_id}/simulate")
+def simulate_rule(
+    rule_id: int,
+    payload: RuleSimulationRequest,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    rule = db.query(SafetyRule).filter(
+        SafetyRule.id == rule_id,
+        SafetyRule.tenant_id == current_user["tenant_id"],
+    ).first()
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Safety rule not found")
+    try:
+        result = simulate_safety_rule(
+            rule,
+            [sample.model_dump() for sample in payload.samples],
+            now=payload.now or datetime.now(timezone.utc),
+            previously_active=payload.previously_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {
+        "rule_id": rule.id,
+        "rule_version": rule.version,
+        "rule_name": rule.name,
+        **result,
+        "side_effects": [],
+    }
 
 
 @router.get("/events")

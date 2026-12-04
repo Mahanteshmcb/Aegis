@@ -79,7 +79,7 @@ export default function EnvironmentalDashboard({ zoneId, token }) {
     setSetpoint(newSetpoint);
     setUpdatingControl(true);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+      const token = null;
       if (!token) return;
 
       const response = await fetch(`${API_URL}/api/v1/environmental/zones/${zoneId}/setpoint`, {
@@ -130,7 +130,7 @@ export default function EnvironmentalDashboard({ zoneId, token }) {
     setUpdatingControl(true);
     setError(null);
     try {
-      const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+      const token = null;
       if (!token) return;
 
       const response = await fetch(`${API_URL}/api/v1/environmental/zones/${zoneId}/scene/${scene}`, {

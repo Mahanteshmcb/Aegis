@@ -1,5 +1,5 @@
 import { render, screen, fireEvent } from '@testing-library/react';
-import Button from '../Button';
+import Button from '../components/Button';
 
 describe('Button Component', () => {
   it('renders button with text', () => {
@@ -23,12 +23,13 @@ describe('Button Component', () => {
   it('applies variant styles', () => {
     render(<Button variant="secondary">Secondary</Button>);
     const button = screen.getByText('Secondary');
-    expect(button).toHaveClass('bg-slate-600');
+    expect(button).toHaveClass('hover:bg-slate-600');
   });
 
   it('shows loading state', () => {
     render(<Button loading>Loading</Button>);
     const button = screen.getByText('Loading');
     expect(button).toBeDisabled();
+    expect(button).toHaveAttribute('aria-busy', 'true');
   });
 });

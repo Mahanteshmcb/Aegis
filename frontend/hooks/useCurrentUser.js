@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { clearAuthToken, getAuthToken, getRefreshToken, setAuthToken, setRefreshToken } from '../utils/auth';
-import { getCurrentUser, refreshAuthToken } from '../utils/api';
+import { getAuthToken } from '../utils/auth';
+import { getBrowserUser } from '../utils/api';
 
 export default function useCurrentUser() {
   const [user, setUser] = useState(null);
@@ -8,40 +8,24 @@ export default function useCurrentUser() {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    const activeToken = getAuthToken();
-    setToken(activeToken);
-
-    if (!activeToken) {
-      setUser(null);
-      setLoading(false);
-      return;
-    }
-
+    let active = true;
     const loadUser = async () => {
       try {
-        let profile;
-        try {
-          profile = await getCurrentUser(activeToken);
-        } catch (error) {
-          const refreshToken = getRefreshToken();
-          if (!refreshToken) throw error;
-          const refreshed = await refreshAuthToken(refreshToken);
-          setAuthToken(refreshed.access_token);
-          setRefreshToken(refreshed.refresh_token);
-          setToken(refreshed.access_token);
-          profile = await getCurrentUser(refreshed.access_token);
-        }
-        setUser(profile);
-      } catch (error) {
-        clearAuthToken();
+        const session = await getBrowserUser();
+        if (!active) return;
+        setUser(session.user);
+        setToken(session.token);
+      } catch {
+        if (!active) return;
         setToken(null);
         setUser(null);
       } finally {
-        setLoading(false);
+        if (active) setLoading(false);
       }
     };
 
     loadUser();
+    return () => { active = false; };
   }, []);
 
   return { user, loading, token };

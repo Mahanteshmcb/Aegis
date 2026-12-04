@@ -3,11 +3,19 @@ Aegis Backend - Authentication Router
 Login, token refresh, user management.
 """
 
+import hashlib
+import hmac
 import logging
-from fastapi import APIRouter, Depends, HTTPException, status, Request
+import math
+from uuid import uuid4
+from fastapi import APIRouter, Depends, HTTPException, status, Request, Response
+from sqlalchemy import case
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from datetime import datetime, timedelta, timezone
-from jose import jwt, JWTError
+import jwt
+from jwt.exceptions import InvalidTokenError
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -22,13 +30,116 @@ from backend.dependencies import (
     role_exists_for_tenant,
 )
 from backend.exceptions import AuthenticationError
-from backend import crud, schemas
+from backend import crud, models_db, schemas
 from backend.config import settings
 from backend.audit_utils import record_actor_audit_event, record_audit_event
 from backend.blockchain_connector import get_blockchain_connector
 from backend.models_db import AuditLog, Session as AuthSession
+from backend.middleware import set_auth_cookies, clear_auth_cookies
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
+
+LOGIN_ATTEMPT_LIMIT = 10
+LOGIN_ATTEMPT_WINDOW_SECONDS = 15 * 60
+REFRESH_ATTEMPT_LIMIT = 30
+REFRESH_ATTEMPT_WINDOW_SECONDS = 60
+
+
+def _reject_disallowed_browser_login_origin(request: Request) -> None:
+    """Reject cross-site form/JSON login responses before issuing cookies."""
+    if settings.environment != "prod":
+        return
+    origin = request.headers.get("origin")
+    referer = request.headers.get("referer")
+    browser_source = origin or referer
+    if not browser_source:
+        return
+    if origin:
+        allowed = origin in settings.cors_origins
+    else:
+        try:
+            from urllib.parse import urlsplit
+            parsed = urlsplit(referer)
+            allowed = f"{parsed.scheme}://{parsed.netloc}" in settings.cors_origins
+        except Exception:
+            allowed = False
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Login origin is not allowed",
+        )
+
+
+def _rate_limit_key(scope: str, identifier: str) -> str:
+    value = f"{scope}:{identifier}".encode()
+    return hmac.new(settings.jwt_secret_key.encode(), value, hashlib.sha256).hexdigest()
+
+
+def _rate_limit_now() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _consume_rate_limit(
+    db: Session,
+    bucket_key: str,
+    attempt_limit: int,
+    window_seconds: int,
+    now: datetime,
+) -> tuple[int, datetime]:
+    bucket_model = models_db.AuthRateLimitBucket
+    dialect = db.get_bind().dialect.name
+    if dialect == "postgresql":
+        insert = postgresql_insert
+    elif dialect == "sqlite":
+        insert = sqlite_insert
+    else:
+        raise RuntimeError(f"Authentication rate limiting is unsupported for {dialect}")
+
+    reset_at = now + timedelta(seconds=window_seconds)
+    window_expired = bucket_model.reset_at <= now
+    statement = insert(bucket_model).values(
+        bucket_key=bucket_key,
+        window_started_at=now,
+        reset_at=reset_at,
+        attempt_count=1,
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[bucket_model.bucket_key],
+        set_={
+            "window_started_at": case(
+                (window_expired, now),
+                else_=bucket_model.window_started_at,
+            ),
+            "reset_at": case(
+                (window_expired, reset_at),
+                else_=bucket_model.reset_at,
+            ),
+            "attempt_count": case(
+                (window_expired, 1),
+                (bucket_model.attempt_count <= attempt_limit, bucket_model.attempt_count + 1),
+                else_=bucket_model.attempt_count,
+            ),
+        },
+    )
+    db.execute(statement)
+    db.query(bucket_model).filter(
+        bucket_model.reset_at <= now,
+        bucket_model.bucket_key != bucket_key,
+    ).delete(synchronize_session=False)
+    attempt_count, bucket_reset_at = db.query(
+        bucket_model.attempt_count,
+        bucket_model.reset_at,
+    ).filter_by(bucket_key=bucket_key).one()
+    return attempt_count, bucket_reset_at
+
+
+def _rate_limit_error(reset_at: datetime, now: datetime, detail: str) -> HTTPException:
+    retry_after = max(1, math.ceil((reset_at - now).total_seconds()))
+    return HTTPException(
+        status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+        detail=detail,
+        headers={"Retry-After": str(retry_after)},
+    )
 
 
 def _record_user_action(db: Session, actor: dict, event_type: str, user, details: dict | None = None):
@@ -49,7 +160,7 @@ class TokenResponse(schemas.BaseModel):
     token_type: str = "bearer"
 
 class RefreshTokenRequest(schemas.BaseModel):
-    refresh_token: str
+    refresh_token: str | None = None
 
 
 class ChangePasswordRequest(schemas.BaseModel):
@@ -62,16 +173,38 @@ class RegisterRequest(schemas.UserCreate):
 def create_access_token(data: dict, expires_delta: timedelta | None = None):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=settings.jwt_access_token_expire_minutes))
-    to_encode.update({"exp": int(expire.timestamp())})
+    to_encode.update({
+        "exp": int(expire.timestamp()),
+        "token_use": "access",
+        "jti": str(uuid4()),
+    })
     encoded_jwt = jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
     return encoded_jwt
 
 def create_refresh_token(data: dict, expires_delta: timedelta | None = None):
     to_encode = data.copy()
     expire = datetime.now(timezone.utc) + (expires_delta or timedelta(days=settings.jwt_refresh_token_expire_days))
-    to_encode.update({"exp": int(expire.timestamp())})
+    to_encode.update({
+        "exp": int(expire.timestamp()),
+        "token_use": "refresh",
+        "jti": str(uuid4()),
+    })
     encoded_jwt = jwt.encode(to_encode, settings.jwt_secret_key, algorithm=settings.jwt_algorithm)
     return encoded_jwt
+
+
+def _session_for_token(user, token: str, token_type: str, family_id: str) -> AuthSession:
+    claims = jwt.decode(token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    expires_at = datetime.fromtimestamp(claims["exp"], tz=timezone.utc)
+    return AuthSession(
+        tenant_id=user.tenant_id,
+        user_id=user.id,
+        token_hash=hashlib.sha256(token.encode()).hexdigest(),
+        token_type=token_type,
+        family_id=family_id,
+        expires_at=expires_at,
+    )
+
 
 @router.post("/auth/register", response_model=schemas.UserRead)
 def register(request: RegisterRequest, db: Session = Depends(get_db)):
@@ -137,12 +270,14 @@ async def reset_password(request: Request, db: Session = Depends(get_db)):
 @router.post("/auth/login", response_model=TokenResponse)
 async def login(
     request: Request,
+    response: Response,
     db: Session = Depends(get_db)
 ):
     """
     Sovereign Login: Handles both Form Data (Swagger) and JSON (Frontend) 
     manually to avoid Pydantic validation 422 errors.
     """
+    _reject_disallowed_browser_login_origin(request)
     email = None
     password = None
     content_type = request.headers.get("Content-Type", "")
@@ -168,6 +303,24 @@ async def login(
         if not email or not password:
             raise AuthenticationError("Missing email or password")
 
+    email = email.strip()
+    rate_limit_key = _rate_limit_key("login", email.casefold())
+    rate_limit_now = _rate_limit_now()
+    attempt_count, reset_at = _consume_rate_limit(
+        db,
+        rate_limit_key,
+        LOGIN_ATTEMPT_LIMIT,
+        LOGIN_ATTEMPT_WINDOW_SECONDS,
+        rate_limit_now,
+    )
+    db.commit()
+    if attempt_count > LOGIN_ATTEMPT_LIMIT:
+        raise _rate_limit_error(
+            reset_at,
+            rate_limit_now,
+            "Too many sign-in attempts. Try again later.",
+        )
+
     # Authenticate via CRUD
     try:
         user = crud.authenticate_user(db, email, password)
@@ -189,26 +342,27 @@ async def login(
         raise AuthenticationError("Invalid email or password")
 
     # Token payload
+    session_family_id = str(uuid4())
     payload = {
         "sub": user.email, 
         "tenant_id": user.tenant_id, 
-        "role": user.role
+        "role": user.role,
+        "sid": session_family_id,
     }
     
     access_token = create_access_token(payload)
     refresh_token = create_refresh_token(payload)
 
     # Record session for revocation support
-    session_row = None
+    session_row = _session_for_token(user, access_token, "access", session_family_id)
+    refresh_session = _session_for_token(user, refresh_token, "refresh", session_family_id)
     try:
-        import hashlib as _hashlib
-        # Compute token hash and expiry
-        token_hash = _hashlib.sha256(access_token.encode()).hexdigest()
-        # decode to get exp
-        payload_decoded = jwt.decode(access_token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
-        exp_ts = payload_decoded.get("exp")
-        expires_at = datetime.fromtimestamp(exp_ts, tz=timezone.utc) if exp_ts else None
-        session_row = crud.create_session(db, user.tenant_id, user.id, token_hash, token_type="access", expires_at=expires_at)
+        db.query(models_db.AuthRateLimitBucket).filter_by(
+            bucket_key=rate_limit_key,
+        ).delete(synchronize_session=False)
+        db.add_all([session_row, refresh_session])
+        db.commit()
+        db.refresh(session_row)
     except Exception as exc:
         db.rollback()
         logger.exception("Failed to persist login session for user %s", user.id)
@@ -231,6 +385,7 @@ async def login(
         logger.exception("Failed to write login_success audit log for tenant %s", user.tenant_id)
         raise HTTPException(status_code=500, detail="Failed to record login audit event") from exc
 
+    set_auth_cookies(response, access_token, refresh_token)
     return TokenResponse(
         access_token=access_token, 
         refresh_token=refresh_token, 
@@ -288,36 +443,128 @@ def change_password(
     return {"message": "Password changed. Sign in again to refresh your sessions."}
 
 @router.post("/auth/refresh", response_model=TokenResponse)
-def refresh_token(request: RefreshTokenRequest):
-    """Refresh access token using refresh token."""
+def refresh_token(
+    refresh_request: RefreshTokenRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
+):
+    """Rotate a persisted refresh token once and issue a new token pair."""
+    refresh_token_value = (
+        refresh_request.refresh_token
+        if refresh_request.refresh_token
+        else request.cookies.get("aegis_refresh")
+    )
+    if not refresh_token_value:
+        raise AuthenticationError("Invalid refresh token")
     try:
-        payload = jwt.decode(request.refresh_token, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
-        user_id = payload.get("sub")
-        tenant_id = payload.get("tenant_id")
-        role = payload.get("role")
-        if not user_id or not tenant_id:
-            raise AuthenticationError("Invalid refresh token")
-        new_payload = {"sub": user_id, "tenant_id": tenant_id, "role": role}
-        access_token = create_access_token(new_payload)
-        refresh_token = create_refresh_token(new_payload)
-        return TokenResponse(access_token=access_token, refresh_token=refresh_token)
-    except JWTError:
+        payload = jwt.decode(refresh_token_value, settings.jwt_secret_key, algorithms=[settings.jwt_algorithm])
+    except InvalidTokenError as exc:
+        raise AuthenticationError("Invalid refresh token") from exc
+
+    subject = payload.get("sub")
+    tenant_id = payload.get("tenant_id")
+    family_id = payload.get("sid")
+    if (
+        payload.get("token_use") != "refresh"
+        or not isinstance(subject, str)
+        or not subject
+        or not isinstance(tenant_id, int)
+        or not family_id
+    ):
         raise AuthenticationError("Invalid refresh token")
 
-@router.post("/auth/logout")
-def logout(request: Request, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
-    """Revoke the current access token and record the session duration."""
-    import hashlib
+    rate_limit_key = _rate_limit_key("refresh", family_id)
+    rate_limit_now = _rate_limit_now()
+    attempt_count, reset_at = _consume_rate_limit(
+        db,
+        rate_limit_key,
+        REFRESH_ATTEMPT_LIMIT,
+        REFRESH_ATTEMPT_WINDOW_SECONDS,
+        rate_limit_now,
+    )
 
+    token_hash = hashlib.sha256(refresh_token_value.encode()).hexdigest()
+    session_row = db.query(AuthSession).filter(
+        AuthSession.token_hash == token_hash,
+        AuthSession.token_type == "refresh",
+        AuthSession.family_id == family_id,
+        AuthSession.tenant_id == tenant_id,
+    ).with_for_update().first()
+    if session_row is None or session_row.revoked:
+        raise AuthenticationError("Invalid refresh token")
+
+    user = db.query(models_db.User).filter(
+        models_db.User.email == subject,
+        models_db.User.tenant_id == tenant_id,
+    ).first()
+    if user is None or session_row.user_id != user.id:
+        raise AuthenticationError("Invalid refresh token")
+
+    if attempt_count > REFRESH_ATTEMPT_LIMIT:
+        db.query(AuthSession).filter(
+            AuthSession.family_id == family_id,
+            AuthSession.user_id == user.id,
+            AuthSession.tenant_id == tenant_id,
+        ).update({AuthSession.revoked: True}, synchronize_session=False)
+        db.commit()
+        raise _rate_limit_error(
+            reset_at,
+            rate_limit_now,
+            "Too many token refreshes. Sign in again.",
+        )
+
+    new_payload = {
+        "sub": user.email,
+        "tenant_id": user.tenant_id,
+        "role": user.role,
+        "sid": family_id,
+    }
+    access_token = create_access_token(new_payload)
+    new_refresh_token = create_refresh_token(new_payload)
+    access_session = _session_for_token(user, access_token, "access", family_id)
+    refresh_session = _session_for_token(user, new_refresh_token, "refresh", family_id)
+    session_row.revoked = True
+    db.add_all([access_session, refresh_session])
+    try:
+        db.commit()
+        db.refresh(access_session)
+    except Exception as exc:
+        db.rollback()
+        logger.exception("Failed to rotate refresh session for user %s", user.id)
+        raise HTTPException(status_code=500, detail="Failed to rotate refresh session") from exc
+
+    set_auth_cookies(response, access_token, new_refresh_token)
+    return TokenResponse(access_token=access_token, refresh_token=new_refresh_token)
+
+@router.post("/auth/logout")
+def logout(
+    request: Request,
+    response: Response,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Revoke the current access token and record the session duration."""
     authorization = request.headers.get("Authorization", "")
     token = authorization.partition(" ")[2].strip()
+    if not token:
+        token = request.cookies.get("aegis_access", "")
     token_hash = hashlib.sha256(token.encode()).hexdigest()
-    session_row = db.query(AuthSession).filter(AuthSession.token_hash == token_hash).first()
-    duration_seconds = None
-    if session_row and session_row.tenant_id == current_user["tenant_id"]:
-        session_row.revoked = True
-        duration_seconds = max(0, int((datetime.utcnow() - session_row.created_at).total_seconds()))
-        db.commit()
+    session_row = db.query(AuthSession).filter(
+        AuthSession.token_hash == token_hash,
+        AuthSession.token_type == "access",
+        AuthSession.user_id == current_user["id"],
+        AuthSession.tenant_id == current_user["tenant_id"],
+    ).first()
+    if session_row is None or session_row.family_id is None:
+        raise AuthenticationError("Could not validate session")
+    db.query(AuthSession).filter(
+        AuthSession.family_id == session_row.family_id,
+        AuthSession.user_id == current_user["id"],
+        AuthSession.tenant_id == current_user["tenant_id"],
+    ).update({AuthSession.revoked: True}, synchronize_session=False)
+    duration_seconds = max(0, int((datetime.utcnow() - session_row.created_at).total_seconds()))
+    db.commit()
 
     record_audit_event(db, get_blockchain_connector(), current_user["tenant_id"], "user_logout", {
         "action": "logout",
@@ -330,6 +577,7 @@ def logout(request: Request, current_user=Depends(get_current_user), db: Session
         "user_agent": request.headers.get("user-agent"),
         "client_ip": request.client.host if request.client else None,
     })
+    clear_auth_cookies(response)
     return {"message": "Logout successful", "session_duration_seconds": duration_seconds}
 
 # === Day 19: RBAC User Management ===

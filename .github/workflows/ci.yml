@@ -16,7 +16,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:14-alpine
+        image: postgres:16-alpine
         env:
           POSTGRES_DB: aegis_db
           POSTGRES_USER: aegis_user
@@ -24,7 +24,7 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U aegis_user"
+          --health-cmd "pg_isready -U aegis_user -d aegis_db"
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
@@ -38,7 +38,7 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: '20'
+          node-version: '24'
       - name: Install backend dependencies
         run: |
           python -m pip install --upgrade pip
@@ -49,15 +49,99 @@ jobs:
           npm ci
       - name: Run backend tests
         env:
-          DATABASE_URL: postgresql://aegis_user:secure_password@localhost:5432/aegis_db
           PYTHONPATH: .
         run: |
           pytest -q
+      - name: Run frontend tests
+        run: |
+          cd frontend
+          npm test -- --runInBand
+      - name: Exercise PostgreSQL migrations, encrypted restore, and telemetry query plan
+        env:
+          AEGIS_TEST_POSTGRES_ADMIN_URL: postgresql+psycopg2://aegis_user:secure_password@127.0.0.1:5432/aegis_db
+        run: |
+          if ! command -v pg_dump || ! command -v pg_restore; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+          python -m pytest -q tests/test_postgres_release.py
       - name: Run frontend build
         run: |
           cd frontend
           npm run build
-      - name: Build Docker images
+      - name: Validate deployment Compose configuration
+        env:
+          POSTGRES_DB: aegis_db
+          POSTGRES_USER: aegis_bootstrap
+          POSTGRES_PASSWORD: ci-compose-only
+          AEGIS_MIGRATOR_PASSWORD: ci-migration-only
+          AEGIS_APP_PASSWORD: ci-app-only
+          DATABASE_URL: postgresql+psycopg2://aegis_app:ci-app-only@postgres:5432/aegis_db
+          MIGRATION_DATABASE_URL: postgresql+psycopg2://aegis_migrator:ci-migration-only@postgres:5432/aegis_db
+          JWT_SECRET_KEY: ci-only-signing-secret-that-is-long-enough
+          CORS_ORIGINS: '["https://aegis.example"]'
+          AEGIS_ALLOWED_HOSTS: '["aegis.example","127.0.0.1"]'
+          NEXT_PUBLIC_API_URL: https://aegis.example
+          AEGIS_PILOT_BACKEND_REPOSITORY: registry.example/aegis/backend
+          AEGIS_PILOT_BACKEND_DIGEST: '1111111111111111111111111111111111111111111111111111111111111111'
+          AEGIS_PILOT_FRONTEND_REPOSITORY: registry.example/aegis/frontend
+          AEGIS_PILOT_FRONTEND_DIGEST: '2222222222222222222222222222222222222222222222222222222222222222'
+          AEGIS_PILOT_MEDIA_DIR: /srv/aegis-pilot/media
+          AEGIS_PILOT_HEARTBEAT_DIR: /srv/aegis-pilot/heartbeat
+          AEGIS_LOCAL_TLS_DIR: /srv/aegis-pilot/tls
+          AEGIS_LOCAL_BACKUP_DIR: /srv/aegis-pilot/archives
+          AEGIS_LOCAL_BACKUP_CONFIG_DIR: /srv/aegis-pilot/backup-config
+          AEGIS_BACKUP_RETENTION_DAYS: '30'
         run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f deploy/compose.pilot.yml config --quiet
+          docker compose -f docker-compose.yml -f deploy/compose.local.yml -f deploy/compose.customer.yml config --quiet
+          docker compose --profile backup -f docker-compose.yml -f deploy/compose.local.yml -f deploy/compose.backup.yml config --quiet
+      - name: Build Docker images and verify their configuration boundaries
+        run: |
+          archive="$(mktemp)"
+          fixtures=()
+          trap 'rm -f -- "$archive" "${fixtures[@]}"' EXIT
+          for directory in backend ai frontend frontend/public; do
+            fixtures+=("$(mktemp "$directory/.env.aegis-image-boundary.XXXXXX")")
+          done
           docker build -f Dockerfile.backend -t aegis-backend:ci .
-          docker build -f frontend/Dockerfile -t aegis-frontend:ci ./frontend
+          docker build -f frontend/Dockerfile --build-arg NEXT_PUBLIC_API_URL=https://aegis.example -t aegis-frontend:ci ./frontend
+          docker run --rm aegis-backend:ci python -c "from backend.main import app"
+          docker build --target builder -f frontend/Dockerfile --build-arg NEXT_PUBLIC_API_URL=https://aegis.example -t aegis-frontend-builder:ci ./frontend
+          docker image save -o "$archive" aegis-backend:ci aegis-frontend:ci aegis-frontend-builder:ci
+          python scripts/verify_image_config.py "$archive"
+      - name: Verify the private pilot edge with synthetic loopback traffic
+        run: |
+          docker build -f deploy/nginx/Dockerfile.verify -t aegis-pilot-edge:ci deploy/nginx
+          docker run --rm --network none aegis-pilot-edge:ci
+      - name: Scan Python dependencies
+        run: |
+          python -m pip install --disable-pip-version-check pip-audit
+          python -m pip_audit --requirement backend/requirements.txt
+      - name: Scan frontend dependencies
+        run: |
+          cd frontend
+          npm audit --omit=dev --audit-level=high
+      - name: Scan source for secrets
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Scan backend container
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: aegis-backend:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+      - name: Scan frontend container
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: aegis-frontend:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH

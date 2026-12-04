@@ -2,14 +2,21 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+RUN addgroup --system aegis \
+    && adduser --system --ingroup aegis --no-create-home aegis
+
 COPY backend/requirements.txt ./backend/requirements.txt
 RUN python -m pip install --upgrade pip \
     && pip install --no-cache-dir -r backend/requirements.txt
 
-COPY backend ./backend
-COPY .env .env
+COPY --chown=aegis:aegis backend ./backend
+COPY --chown=aegis:aegis ai ./ai
+RUN mkdir -p /app/storage && chown aegis:aegis /app/storage
 
 ENV PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONPATH=/app
+
+USER aegis
 
 CMD ["uvicorn", "backend.main:app", "--host", "0.0.0.0", "--port", "8001"]

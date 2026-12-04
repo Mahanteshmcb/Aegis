@@ -60,6 +60,18 @@ class WasteContainerResponse(BaseModel):
     location: Optional[str]
     active: bool
     last_emptied: Optional[str]
+    emptying_frequency_days: int = 7
+
+
+class WasteContainerUpdate(BaseModel):
+    container_name: Optional[str] = None
+    waste_type: Optional[str] = None
+    capacity_kg: Optional[float] = Field(default=None, gt=0)
+    current_load_kg: Optional[float] = Field(default=None, ge=0)
+    location: Optional[str] = None
+    active: Optional[bool] = None
+    last_emptied: Optional[datetime] = None
+    emptying_frequency_days: Optional[int] = Field(default=None, gt=0)
 
 
 class WasteSortingLogRequest(BaseModel):
@@ -89,9 +101,13 @@ class CompostingProcessRequest(BaseModel):
     process_name: str
     pile_id: str
     organic_input_kg: float
+    current_weight_kg: Optional[float] = Field(default=None, ge=0)
     moisture_percent: Optional[float] = None
     temperature_celsius: Optional[float] = None
     carbon_nitrogen_ratio: Optional[float] = None
+    status: str = "preparing"
+    stage: Optional[str] = None
+    expected_completion: Optional[datetime] = None
 
 
 class CompostingProcessResponse(BaseModel):
@@ -106,6 +122,24 @@ class CompostingProcessResponse(BaseModel):
     stage: Optional[str]
     completed_at: Optional[str]
     compost_output_kg: float
+    carbon_nitrogen_ratio: Optional[float] = None
+    expected_completion: Optional[str] = None
+    pathogen_tested: bool = False
+    pathogen_safe: Optional[bool] = None
+
+
+class CompostingProcessUpdate(BaseModel):
+    process_name: Optional[str] = None
+    pile_id: Optional[str] = None
+    status: Optional[str] = None
+    current_weight_kg: Optional[float] = Field(default=None, ge=0)
+    moisture_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    temperature_celsius: Optional[float] = None
+    carbon_nitrogen_ratio: Optional[float] = Field(default=None, gt=0)
+    stage: Optional[str] = None
+    expected_completion: Optional[datetime] = None
+    pathogen_tested: Optional[bool] = None
+    pathogen_safe: Optional[bool] = None
 
 
 class RecyclingProcessRequest(BaseModel):
@@ -114,6 +148,12 @@ class RecyclingProcessRequest(BaseModel):
     input_weight_kg: float
     processing_method: Optional[str] = None
     destination_facility: Optional[str] = None
+    current_weight_kg: Optional[float] = Field(default=None, ge=0)
+    status: str = "pending"
+    recovery_rate_percent: float = Field(default=0, ge=0, le=100)
+    output_material_type: Optional[str] = None
+    cost_per_kg: Optional[float] = Field(default=None, ge=0)
+    environmental_impact_score: Optional[float] = Field(default=None, ge=0)
 
 
 class RecyclingProcessResponse(BaseModel):
@@ -127,6 +167,23 @@ class RecyclingProcessResponse(BaseModel):
     output_weight_kg: float
     completed_at: Optional[str]
     environmental_impact_score: Optional[float]
+    output_material_type: Optional[str] = None
+    destination_facility: Optional[str] = None
+    processing_method: Optional[str] = None
+    cost_per_kg: Optional[float] = None
+
+
+class RecyclingProcessUpdate(BaseModel):
+    process_name: Optional[str] = None
+    material_type: Optional[str] = None
+    current_weight_kg: Optional[float] = Field(default=None, ge=0)
+    status: Optional[str] = None
+    recovery_rate_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    output_material_type: Optional[str] = None
+    destination_facility: Optional[str] = None
+    processing_method: Optional[str] = None
+    cost_per_kg: Optional[float] = Field(default=None, ge=0)
+    environmental_impact_score: Optional[float] = Field(default=None, ge=0)
 
 
 class HazardousWasteStorageRequest(BaseModel):
@@ -142,6 +199,14 @@ class HazardousWasteStorageRequest(BaseModel):
     storage_temperature_min: Optional[float] = None
     storage_temperature_max: Optional[float] = None
     ventilation_required: Optional[bool] = False
+    container_condition: str = "good"
+    is_sealed: bool = True
+    leak_detection_sensor: bool = False
+    last_inspected: Optional[datetime] = None
+    inspection_interval_days: int = Field(default=30, gt=0)
+    disposal_scheduled: Optional[datetime] = None
+    disposal_facility: Optional[str] = None
+    safety_data_sheet_available: bool = True
 
 
 class HazardousWasteStorageResponse(BaseModel):
@@ -158,6 +223,37 @@ class HazardousWasteStorageResponse(BaseModel):
     last_inspected: Optional[str]
     disposal_scheduled: Optional[str]
     disposal_facility: Optional[str]
+    concentration_percent: Optional[float] = None
+    physical_state: Optional[str] = None
+    storage_temperature_min: Optional[float] = None
+    storage_temperature_max: Optional[float] = None
+    leak_detection_sensor: bool = False
+    ventilation_required: bool = False
+    inspection_interval_days: int = 30
+    safety_data_sheet_available: bool = True
+
+
+class HazardousWasteStorageUpdate(BaseModel):
+    container_id: Optional[str] = None
+    chemical_name: Optional[str] = None
+    chemical_type: Optional[str] = None
+    cas_number: Optional[str] = None
+    hazard_classification: Optional[str] = None
+    quantity_liters: Optional[float] = Field(default=None, ge=0)
+    concentration_percent: Optional[float] = Field(default=None, ge=0, le=100)
+    physical_state: Optional[str] = None
+    storage_location: Optional[str] = None
+    storage_temperature_min: Optional[float] = None
+    storage_temperature_max: Optional[float] = None
+    container_condition: Optional[str] = None
+    is_sealed: Optional[bool] = None
+    leak_detection_sensor: Optional[bool] = None
+    ventilation_required: Optional[bool] = None
+    last_inspected: Optional[datetime] = None
+    inspection_interval_days: Optional[int] = Field(default=None, gt=0)
+    disposal_scheduled: Optional[datetime] = None
+    disposal_facility: Optional[str] = None
+    safety_data_sheet_available: Optional[bool] = None
 
 
 class WasteProcessingLogRequest(BaseModel):
@@ -195,6 +291,26 @@ class WasteMetricsResponse(BaseModel):
 
 
 # --- ENDPOINTS ---
+
+
+def _tenant_record(db: Session, model, record_id: int, tenant_id: int, label: str):
+    record = (
+        db.query(model)
+        .filter(model.id == record_id, model.tenant_id == tenant_id)
+        .first()
+    )
+    if not record:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+    return record
+
+
+def _apply_updates(record, payload: BaseModel, nullable_fields: set[str]) -> dict:
+    updates = payload.model_dump(exclude_unset=True)
+    for field, value in updates.items():
+        if value is None and field not in nullable_fields:
+            raise HTTPException(status_code=422, detail=f"{field} cannot be null")
+        setattr(record, field, value)
+    return updates
 
 
 def _get_or_create_metrics(db: Session, tenant_id: int) -> WasteMetrics:
@@ -250,6 +366,7 @@ def list_waste_containers(db: Session = Depends(get_db), current_user=Depends(ge
             "location": c.location,
             "active": c.active,
             "last_emptied": c.last_emptied.isoformat() if c.last_emptied else None,
+            "emptying_frequency_days": c.emptying_frequency_days,
         }
         for c in containers
     ]
@@ -285,7 +402,51 @@ def create_waste_container(
         "location": container.location,
         "active": container.active,
         "last_emptied": container.last_emptied.isoformat() if container.last_emptied else None,
+        "emptying_frequency_days": container.emptying_frequency_days,
     }
+
+
+@router.put("/containers/{container_id}", response_model=WasteContainerResponse)
+def update_waste_container(
+    container_id: int,
+    payload: WasteContainerUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    container = _tenant_record(db, WasteContainer, container_id, current_user["tenant_id"], "Waste container")
+    updates = _apply_updates(container, payload, {"location", "last_emptied"})
+    capacity = updates.get("capacity_kg", container.capacity_kg)
+    current_load = updates.get("current_load_kg", container.current_load_kg)
+    if current_load > capacity:
+        raise HTTPException(status_code=422, detail="Current load cannot exceed container capacity")
+    db.commit()
+    db.refresh(container)
+    _record_waste_action(db, current_user, "waste_container_updated", "waste_container", container.id, updates)
+    return {
+        "id": container.id,
+        "container_name": container.container_name,
+        "waste_type": container.waste_type,
+        "capacity_kg": container.capacity_kg,
+        "current_load_kg": container.current_load_kg,
+        "location": container.location,
+        "active": container.active,
+        "last_emptied": container.last_emptied.isoformat() if container.last_emptied else None,
+        "emptying_frequency_days": container.emptying_frequency_days,
+    }
+
+
+@router.delete("/containers/{container_id}")
+def delete_waste_container(
+    container_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    container = _tenant_record(db, WasteContainer, container_id, current_user["tenant_id"], "Waste container")
+    details = {"name": container.container_name, "waste_type": container.waste_type}
+    db.delete(container)
+    db.commit()
+    _record_waste_action(db, current_user, "waste_container_deleted", "waste_container", container_id, details)
+    return {"message": "Waste container deleted"}
 
 
 @router.post("/sorting", response_model=WasteSortingLogResponse)
@@ -383,10 +544,13 @@ def create_composting_process(
         process_name=payload.process_name,
         pile_id=payload.pile_id,
         organic_input_kg=payload.organic_input_kg,
-        current_weight_kg=payload.organic_input_kg,
+        current_weight_kg=payload.current_weight_kg if payload.current_weight_kg is not None else payload.organic_input_kg,
         moisture_percent=payload.moisture_percent,
         temperature_celsius=payload.temperature_celsius,
         carbon_nitrogen_ratio=payload.carbon_nitrogen_ratio,
+        status=payload.status,
+        stage=payload.stage,
+        expected_completion=payload.expected_completion,
         started_at=datetime.utcnow(),
     )
     db.add(process)
@@ -438,9 +602,48 @@ def list_composting_processes(db: Session = Depends(get_db), current_user=Depend
             "stage": p.stage,
             "completed_at": p.completed_at.isoformat() if p.completed_at else None,
             "compost_output_kg": p.compost_output_kg,
+            "carbon_nitrogen_ratio": p.carbon_nitrogen_ratio,
+            "expected_completion": p.expected_completion.isoformat() if p.expected_completion else None,
+            "pathogen_tested": p.pathogen_tested,
+            "pathogen_safe": p.pathogen_safe,
         }
         for p in processes
     ]
+
+
+@router.put("/composting/{process_id}", response_model=CompostingProcessResponse)
+def update_composting_process(
+    process_id: int,
+    payload: CompostingProcessUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    process = _tenant_record(db, CompostingProcess, process_id, current_user["tenant_id"], "Composting process")
+    updates = _apply_updates(
+        process,
+        payload,
+        {"moisture_percent", "temperature_celsius", "stage", "expected_completion", "pathogen_safe"},
+    )
+    db.commit()
+    db.refresh(process)
+    _record_waste_action(db, current_user, "waste_composting_process_updated", "composting_process", process.id, updates)
+    return {
+        "id": process.id,
+        "process_name": process.process_name,
+        "pile_id": process.pile_id,
+        "status": process.status,
+        "organic_input_kg": process.organic_input_kg,
+        "current_weight_kg": process.current_weight_kg,
+        "moisture_percent": process.moisture_percent,
+        "temperature_celsius": process.temperature_celsius,
+        "stage": process.stage,
+        "completed_at": process.completed_at.isoformat() if process.completed_at else None,
+        "compost_output_kg": process.compost_output_kg,
+        "carbon_nitrogen_ratio": process.carbon_nitrogen_ratio,
+        "expected_completion": process.expected_completion.isoformat() if process.expected_completion else None,
+        "pathogen_tested": process.pathogen_tested,
+        "pathogen_safe": process.pathogen_safe,
+    }
 
 
 @router.post("/recycling", response_model=RecyclingProcessResponse)
@@ -454,9 +657,14 @@ def create_recycling_process(
         process_name=payload.process_name,
         material_type=payload.material_type,
         input_weight_kg=payload.input_weight_kg,
-        current_weight_kg=payload.input_weight_kg,
+        current_weight_kg=payload.current_weight_kg if payload.current_weight_kg is not None else payload.input_weight_kg,
+        status=payload.status,
+        recovery_rate_percent=payload.recovery_rate_percent,
+        output_material_type=payload.output_material_type,
         processing_method=payload.processing_method,
         destination_facility=payload.destination_facility,
+        cost_per_kg=payload.cost_per_kg,
+        environmental_impact_score=payload.environmental_impact_score,
         started_at=datetime.utcnow(),
     )
     db.add(process)
@@ -507,9 +715,47 @@ def list_recycling_processes(db: Session = Depends(get_db), current_user=Depends
             "output_weight_kg": p.output_weight_kg,
             "completed_at": p.completed_at.isoformat() if p.completed_at else None,
             "environmental_impact_score": p.environmental_impact_score,
+            "output_material_type": p.output_material_type,
+            "destination_facility": p.destination_facility,
+            "processing_method": p.processing_method,
+            "cost_per_kg": p.cost_per_kg,
         }
         for p in processes
     ]
+
+
+@router.put("/recycling/{process_id}", response_model=RecyclingProcessResponse)
+def update_recycling_process(
+    process_id: int,
+    payload: RecyclingProcessUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    process = _tenant_record(db, RecyclingProcess, process_id, current_user["tenant_id"], "Recycling process")
+    updates = _apply_updates(
+        process,
+        payload,
+        {"output_material_type", "destination_facility", "processing_method", "cost_per_kg", "environmental_impact_score"},
+    )
+    db.commit()
+    db.refresh(process)
+    _record_waste_action(db, current_user, "waste_recycling_process_updated", "recycling_process", process.id, updates)
+    return {
+        "id": process.id,
+        "process_name": process.process_name,
+        "material_type": process.material_type,
+        "input_weight_kg": process.input_weight_kg,
+        "current_weight_kg": process.current_weight_kg,
+        "status": process.status,
+        "recovery_rate_percent": process.recovery_rate_percent,
+        "output_weight_kg": process.output_weight_kg,
+        "completed_at": process.completed_at.isoformat() if process.completed_at else None,
+        "environmental_impact_score": process.environmental_impact_score,
+        "output_material_type": process.output_material_type,
+        "destination_facility": process.destination_facility,
+        "processing_method": process.processing_method,
+        "cost_per_kg": process.cost_per_kg,
+    }
 
 
 @router.post("/hazardous", response_model=HazardousWasteStorageResponse)
@@ -532,7 +778,14 @@ def create_hazardous_waste_storage(
         storage_temperature_min=payload.storage_temperature_min,
         storage_temperature_max=payload.storage_temperature_max,
         ventilation_required=payload.ventilation_required,
-        last_inspected=datetime.utcnow(),
+        container_condition=payload.container_condition,
+        is_sealed=payload.is_sealed,
+        leak_detection_sensor=payload.leak_detection_sensor,
+        last_inspected=payload.last_inspected or datetime.utcnow(),
+        inspection_interval_days=payload.inspection_interval_days,
+        disposal_scheduled=payload.disposal_scheduled,
+        disposal_facility=payload.disposal_facility,
+        safety_data_sheet_available=payload.safety_data_sheet_available,
     )
     db.add(storage)
     db.commit()
@@ -563,6 +816,14 @@ def create_hazardous_waste_storage(
         "last_inspected": storage.last_inspected.isoformat(),
         "disposal_scheduled": storage.disposal_scheduled.isoformat() if storage.disposal_scheduled else None,
         "disposal_facility": storage.disposal_facility,
+        "concentration_percent": storage.concentration_percent,
+        "physical_state": storage.physical_state,
+        "storage_temperature_min": storage.storage_temperature_min,
+        "storage_temperature_max": storage.storage_temperature_max,
+        "leak_detection_sensor": storage.leak_detection_sensor,
+        "ventilation_required": storage.ventilation_required,
+        "inspection_interval_days": storage.inspection_interval_days,
+        "safety_data_sheet_available": storage.safety_data_sheet_available,
     }
 
 
@@ -588,9 +849,92 @@ def list_hazardous_waste(db: Session = Depends(get_db), current_user=Depends(get
             "last_inspected": s.last_inspected.isoformat(),
             "disposal_scheduled": s.disposal_scheduled.isoformat() if s.disposal_scheduled else None,
             "disposal_facility": s.disposal_facility,
+            "concentration_percent": s.concentration_percent,
+            "physical_state": s.physical_state,
+            "storage_temperature_min": s.storage_temperature_min,
+            "storage_temperature_max": s.storage_temperature_max,
+            "leak_detection_sensor": s.leak_detection_sensor,
+            "ventilation_required": s.ventilation_required,
+            "inspection_interval_days": s.inspection_interval_days,
+            "safety_data_sheet_available": s.safety_data_sheet_available,
         }
         for s in storages
     ]
+
+
+@router.put("/hazardous/{storage_id}", response_model=HazardousWasteStorageResponse)
+def update_hazardous_waste_storage(
+    storage_id: int,
+    payload: HazardousWasteStorageUpdate,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    storage = _tenant_record(db, HazardousWasteStorage, storage_id, current_user["tenant_id"], "Hazardous storage record")
+    previous_quantity = float(storage.quantity_liters or 0)
+    updates = _apply_updates(
+        storage,
+        payload,
+        {
+            "cas_number", "hazard_classification", "concentration_percent",
+            "storage_temperature_min", "storage_temperature_max", "last_inspected",
+            "disposal_scheduled", "disposal_facility",
+        },
+    )
+    if storage.storage_temperature_min is not None and storage.storage_temperature_max is not None:
+        if storage.storage_temperature_min > storage.storage_temperature_max:
+            raise HTTPException(status_code=422, detail="Minimum storage temperature cannot exceed maximum")
+    db.commit()
+    db.refresh(storage)
+    quantity_delta = float(storage.quantity_liters or 0) - previous_quantity
+    if quantity_delta:
+        metrics = _get_or_create_metrics(db, current_user["tenant_id"])
+        metrics.total_waste_collected_kg += quantity_delta
+        metrics.hazardous_waste_kg += quantity_delta
+        _recalculate_metrics(metrics)
+        db.commit()
+    _record_waste_action(db, current_user, "hazardous_waste_updated", "hazardous_waste_storage", storage.id, updates)
+    return {
+        "id": storage.id,
+        "container_id": storage.container_id,
+        "chemical_name": storage.chemical_name,
+        "chemical_type": storage.chemical_type,
+        "cas_number": storage.cas_number,
+        "hazard_classification": storage.hazard_classification,
+        "quantity_liters": storage.quantity_liters,
+        "storage_location": storage.storage_location,
+        "container_condition": storage.container_condition,
+        "is_sealed": storage.is_sealed,
+        "last_inspected": storage.last_inspected.isoformat() if storage.last_inspected else None,
+        "disposal_scheduled": storage.disposal_scheduled.isoformat() if storage.disposal_scheduled else None,
+        "disposal_facility": storage.disposal_facility,
+        "concentration_percent": storage.concentration_percent,
+        "physical_state": storage.physical_state,
+        "storage_temperature_min": storage.storage_temperature_min,
+        "storage_temperature_max": storage.storage_temperature_max,
+        "leak_detection_sensor": storage.leak_detection_sensor,
+        "ventilation_required": storage.ventilation_required,
+        "inspection_interval_days": storage.inspection_interval_days,
+        "safety_data_sheet_available": storage.safety_data_sheet_available,
+    }
+
+
+@router.delete("/hazardous/{storage_id}")
+def delete_hazardous_waste_storage(
+    storage_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    storage = _tenant_record(db, HazardousWasteStorage, storage_id, current_user["tenant_id"], "Hazardous storage record")
+    quantity = float(storage.quantity_liters or 0)
+    details = {"chemical_name": storage.chemical_name, "quantity_liters": quantity}
+    db.delete(storage)
+    metrics = _get_or_create_metrics(db, current_user["tenant_id"])
+    metrics.total_waste_collected_kg -= quantity
+    metrics.hazardous_waste_kg -= quantity
+    _recalculate_metrics(metrics)
+    db.commit()
+    _record_waste_action(db, current_user, "hazardous_waste_deleted", "hazardous_waste_storage", storage_id, details)
+    return {"message": "Hazardous storage record deleted"}
 
 
 @router.post("/processing", response_model=WasteProcessingLogResponse)

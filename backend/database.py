@@ -3,17 +3,32 @@ Aegis Backend - Database Configuration
 SQLAlchemy setup and session management.
 """
 
+from contextlib import nullcontext
 import logging
 import re
 import sqlite3
 from pathlib import Path
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Float, Text, JSON, create_engine, event, text
-from sqlalchemy.orm import relationship, declarative_base, sessionmaker
-from sqlalchemy.orm import declarative_base, sessionmaker
+from sqlalchemy import (
+    Column,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Float,
+    Text,
+    JSON,
+    create_engine,
+    event,
+    inspect,
+    text,
+)
+from sqlalchemy.engine import Connection
+from sqlalchemy.orm import Session, relationship, declarative_base, sessionmaker
 from datetime import datetime
 import json
 
 from passlib.hash import bcrypt
+from pydantic import EmailStr, TypeAdapter, ValidationError
 from backend.config import settings
 from backend.services.estate_seed import build_estate_seed_snapshot
 
@@ -175,6 +190,20 @@ def _create_sqlite_engine(database_url: str):
     )
 
 
+def _create_postgres_engine(database_url: str):
+    """Create a bounded PostgreSQL connection pool with stale-connection checks."""
+    return create_engine(
+        database_url,
+        echo=settings.sqlalchemy_echo,
+        connect_args={"connect_timeout": 3},
+        pool_pre_ping=True,
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+        pool_timeout=settings.database_pool_timeout_seconds,
+        pool_recycle=settings.database_pool_recycle_seconds,
+    )
+
+
 # Create database engine
 if settings.database_url.startswith("sqlite"):
     engine = _create_sqlite_engine(settings.database_url)
@@ -187,11 +216,7 @@ if settings.database_url.startswith("sqlite"):
         cursor.close()
 else:
     # PostgreSQL or other databases
-    engine = create_engine(
-        settings.database_url,
-        echo=settings.sqlalchemy_echo,
-        pool_pre_ping=True,
-    )
+    engine = _create_postgres_engine(settings.database_url)
 
 # Session factory
 SessionLocal = sessionmaker(
@@ -277,16 +302,19 @@ def _ensure_device_adapter_column_sqlite() -> None:
     if not settings.database_url.startswith("sqlite"):
         return
     with engine.begin() as conn:
-        columns = {
+        device_columns = {
             row[1] for row in conn.execute(text("PRAGMA table_info('digital_twin_devices')"))
         }
-        if "adapter_type" not in columns:
+        if "adapter_type" not in device_columns:
             conn.exec_driver_sql(
                 "ALTER TABLE digital_twin_devices "
                 "ADD COLUMN adapter_type VARCHAR(24) NOT NULL DEFAULT 'simulation'"
             )
 
-        if 'zone_id' in columns and 'id' in columns:
+        zone_columns = {
+            row[1] for row in conn.execute(text("PRAGMA table_info('zones')"))
+        }
+        if "zone_id" in zone_columns and "id" in zone_columns:
             conn.execute(
                 text("UPDATE zones SET id = CAST(zone_id AS INTEGER) WHERE id IS NULL OR id = 0 AND zone_id NOT NULL AND zone_id GLOB '[0-9]*'"),
             )
@@ -330,7 +358,12 @@ def _ensure_device_adapter_column_sqlite() -> None:
 
 def _seed_default_tenant_and_sample_data() -> None:
     """Seed a default tenant, admin user, sample zone, and sample sensor."""
+    production = settings.environment == "prod"
+    created_tenant = False
     with engine.begin() as conn:
+        if production and conn.dialect.name == "postgresql":
+            conn.execute(text("SET LOCAL lock_timeout = '15s'"))
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('aegis production bootstrap'))"))
         tenant_row = conn.execute(
             text("SELECT id FROM tenants WHERE name = :name"),
             {"name": "Aegis Tenant"},
@@ -359,63 +392,100 @@ def _seed_default_tenant_and_sample_data() -> None:
                     text("SELECT id FROM tenants WHERE name = :name"),
                     {"name": "Aegis Tenant"},
                 ).scalar_one()
+                created_tenant = True
         else:
             tenant_id = tenant_row[0]
 
-        # Ensure a default admin user exists for login and setup.
+        # Ensure local demos have a login; production bootstrap must be explicit.
         admin_email = "admin@aegis.com"
         legacy_admin_email = "admin@aegis.local"
 
-        current_admin = conn.execute(
-            text("SELECT id FROM users WHERE email = :email"),
-            {"email": admin_email},
-        ).fetchone()
-        legacy_admin = conn.execute(
-            text("SELECT id FROM users WHERE email = :email"),
-            {"email": legacy_admin_email},
-        ).fetchone()
-
-        if current_admin is None and legacy_admin is None:
-            now = datetime.utcnow().isoformat(sep=' ')
-            admin_password = bcrypt.hash("admin1234")
-            conn.execute(
+        if production:
+            existing_admin = conn.execute(
                 text(
-                    "INSERT INTO users (email, hashed_password, role, tenant_id, created_at, updated_at) "
-                    "VALUES (:email, :hashed_password, :role, :tenant_id, :created_at, :updated_at)"
+                    "SELECT id, email, hashed_password FROM users WHERE tenant_id = :tenant_id "
+                    "AND role IN ('admin', 'superadmin') LIMIT 1"
                 ),
-                {
-                    "email": admin_email,
-                    "hashed_password": admin_password,
-                    "role": "admin",
-                    "tenant_id": tenant_id,
-                    "created_at": now,
-                    "updated_at": now,
-                },
-            )
+                {"tenant_id": tenant_id},
+            ).fetchone()
+            bootstrap_email = settings.bootstrap_admin_email
+            bootstrap_password = settings.bootstrap_admin_password
+            if existing_admin is not None:
+                if bcrypt.verify("admin1234", existing_admin.hashed_password):
+                    raise RuntimeError(
+                        "A development default administrator password is present; "
+                        "change it before production startup."
+                    )
+            elif (
+                not bootstrap_email
+                or not bootstrap_email.strip()
+                or bootstrap_password is None
+                or not bootstrap_password.get_secret_value()
+            ):
+                raise RuntimeError(
+                    "Production database has no tenant administrator; configure "
+                    "AEGIS_BOOTSTRAP_ADMIN_EMAIL and AEGIS_BOOTSTRAP_ADMIN_PASSWORD "
+                    "for the initial startup."
+                )
+            else:
+                try:
+                    validated_bootstrap_email = TypeAdapter(EmailStr).validate_python(bootstrap_email.strip())
+                except ValidationError:
+                    raise RuntimeError("AEGIS_BOOTSTRAP_ADMIN_EMAIL must be a valid email address.") from None
+                now = datetime.utcnow().isoformat(sep=' ')
+                conn.execute(
+                    text(
+                        "INSERT INTO users (email, hashed_password, role, tenant_id, created_at, updated_at) "
+                        "VALUES (:email, :hashed_password, 'admin', :tenant_id, :created_at, :updated_at)"
+                    ),
+                    {
+                        "email": validated_bootstrap_email,
+                        "hashed_password": bcrypt.hash(bootstrap_password.get_secret_value()),
+                        "tenant_id": tenant_id,
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                )
+            # A production restart must preserve tenant edits and deletions.
+            if not created_tenant:
+                return
         else:
-            user_id = current_admin[0] if current_admin is not None else legacy_admin[0]
-            now = datetime.utcnow().isoformat(sep=' ')
-            admin_password = bcrypt.hash("admin1234")
-            conn.execute(
-                text(
-                    "UPDATE users SET email = :email, hashed_password = :hashed_password, role = :role, tenant_id = :tenant_id, updated_at = :updated_at "
-                    "WHERE id = :id"
-                ),
-                {
-                    "id": user_id,
-                    "email": admin_email,
-                    "hashed_password": admin_password,
-                    "role": "admin",
-                    "tenant_id": tenant_id,
-                    "updated_at": now,
-                },
-            )
+            current_admin = conn.execute(
+                text("SELECT id FROM users WHERE email = :email"),
+                {"email": admin_email},
+            ).fetchone()
+            legacy_admin = conn.execute(
+                text("SELECT id FROM users WHERE email = :email"),
+                {"email": legacy_admin_email},
+            ).fetchone()
 
-            # Remove any leftover legacy local-admin row.
-            conn.execute(
-                text("DELETE FROM users WHERE email = :legacy_email"),
-                {"legacy_email": legacy_admin_email},
-            )
+            if current_admin is None and legacy_admin is None:
+                now = datetime.utcnow().isoformat(sep=' ')
+                conn.execute(
+                    text(
+                        "INSERT INTO users (email, hashed_password, role, tenant_id, created_at, updated_at) "
+                        "VALUES (:email, :hashed_password, 'admin', :tenant_id, :created_at, :updated_at)"
+                    ),
+                    {
+                        "email": admin_email,
+                        "hashed_password": bcrypt.hash("admin1234"),
+                        "tenant_id": tenant_id,
+                        "created_at": now,
+                        "updated_at": now,
+                    },
+                )
+            elif current_admin is None:
+                conn.execute(
+                    text(
+                        "UPDATE users SET email = :email, role = 'admin', tenant_id = :tenant_id "
+                        "WHERE id = :id"
+                    ),
+                    {
+                        "id": legacy_admin[0],
+                        "email": admin_email,
+                        "tenant_id": tenant_id,
+                    },
+                )
 
         # Ensure a sample zone exists for the tenant.
         zone_count = conn.execute(
@@ -502,10 +572,19 @@ def _seed_default_tenant_and_sample_data() -> None:
                 },
             )
 
+        if production:
+            _seed_canonical_estate_snapshot(tenant_id, zone_id, connection=conn)
+            return
+
     _seed_canonical_estate_snapshot(tenant_id, zone_id)
 
 
-def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None = None) -> None:
+def _seed_canonical_estate_snapshot(
+    tenant_id: int,
+    fallback_zone_id: int | None = None,
+    *,
+    connection: Connection | None = None,
+) -> None:
     """Seed a realistic estate model from one canonical snapshot.
 
     This keeps the database consistent across controllers and pages by removing
@@ -513,8 +592,9 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
     """
     snapshot = build_estate_seed_snapshot()
     zone_lookup: dict[str, int] = {}
+    zone_layout_lookup: dict[str, dict] = {}
 
-    with engine.begin() as conn:
+    with (engine.begin() if connection is None else nullcontext(connection)) as conn:
         for zone in snapshot["zones"]:
             zone_name = zone["name"]
             existing = conn.execute(
@@ -523,10 +603,10 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
             ).scalar_one_or_none()
 
             if existing is None:
-                result = conn.execute(
+                existing = conn.execute(
                     text(
-                        "INSERT INTO zones (tenant_id, name, description, location, coordinates, asset_ratio, position_ratio, target_metrics, spatial_status, coordinate_system, length_unit, created_at, updated_at) "
-                        "VALUES (:tenant_id, :name, :description, :location, :coordinates, :asset_ratio, :position_ratio, :target_metrics, :spatial_status, :coordinate_system, :length_unit, :created_at, :updated_at)"
+                        "INSERT INTO zones (tenant_id, name, description, location, coordinates, asset_ratio, position_ratio, target_metrics, spatial_position, dimensions, spatial_status, coordinate_system, length_unit, created_at, updated_at) "
+                        "VALUES (:tenant_id, :name, :description, :location, :coordinates, :asset_ratio, :position_ratio, :target_metrics, :spatial_position, :dimensions, :spatial_status, :coordinate_system, :length_unit, :created_at, :updated_at) RETURNING id"
                     ),
                     {
                         "tenant_id": tenant_id,
@@ -537,20 +617,55 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
                         "asset_ratio": "1:1",
                         "position_ratio": "50:50",
                         "target_metrics": json.dumps({"status": "configured"}),
+                        "spatial_position": json.dumps(zone["spatial_position"]),
+                        "dimensions": json.dumps(zone["dimensions"]),
                         "spatial_status": "inferred",
                         "coordinate_system": "estate-local",
                         "length_unit": "m",
                         "created_at": datetime.utcnow().isoformat(sep=' '),
                         "updated_at": datetime.utcnow().isoformat(sep=' '),
                     },
+                ).scalar_one()
+            else:
+                conn.execute(
+                    text(
+                        "UPDATE zones SET spatial_position = :spatial_position, dimensions = :dimensions, "
+                        "coordinate_system = COALESCE(coordinate_system, :coordinate_system), length_unit = COALESCE(length_unit, :length_unit), updated_at = :updated_at "
+                        "WHERE id = :zone_id AND (spatial_position IS NULL OR dimensions IS NULL)"
+                    ),
+                    {
+                        "zone_id": int(existing),
+                        "spatial_position": json.dumps(zone["spatial_position"]),
+                        "dimensions": json.dumps(zone["dimensions"]),
+                        "coordinate_system": "estate-local",
+                        "length_unit": "m",
+                        "updated_at": datetime.utcnow().isoformat(sep=' '),
+                    },
                 )
-                existing = result.lastrowid
             zone_lookup[zone_name] = int(existing)
+            zone_layout_lookup[zone_name] = {
+                "position": zone["spatial_position"],
+                "dimensions": zone["dimensions"],
+            }
 
         for device in snapshot["devices"]:
             device_id = device["device_id"]
             zone_name = device["zone_name"]
             zone_id = zone_lookup.get(zone_name, fallback_zone_id)
+            layout = zone_layout_lookup.get(zone_name)
+            seed_position = device.get("position", {"x": 0.0, "y": 1.0, "z": 0.0})
+            if layout:
+                center = layout["position"]
+                dimensions = layout["dimensions"]
+                half_width = max((float(dimensions["width"]) - 4.0) / 2.0, 2.0)
+                half_depth = max((float(dimensions["depth"]) - 4.0) / 2.0, 2.0)
+                canonical_position = {
+                    "x": round(center["x"] + max(-half_width, min(half_width, float(seed_position.get("x", 0.0)))), 3),
+                    "y": round(max(0.2, float(seed_position.get("y", 1.0))), 3),
+                    "z": round(center["z"] + max(-half_depth, min(half_depth, float(seed_position.get("z", 0.0)))), 3),
+                }
+            else:
+                canonical_position = seed_position
 
             existing = conn.execute(
                 text("SELECT id FROM digital_twin_devices WHERE tenant_id = :tenant_id AND device_id = :device_id"),
@@ -558,13 +673,29 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
             ).scalar_one_or_none()
 
             if existing is not None:
+                conn.execute(
+                    text(
+                        "UPDATE digital_twin_devices SET zone_id = :zone_id, position = :position, scene_model = :scene_model, "
+                        "position_configured = TRUE, spatial_status = COALESCE(spatial_status, 'inferred'), "
+                        "coordinate_system = COALESCE(coordinate_system, 'estate-local'), length_unit = COALESCE(length_unit, 'm'), "
+                        "last_updated = :last_updated "
+                        "WHERE id = :device_id AND position_configured = FALSE"
+                    ),
+                    {
+                        "device_id": int(existing),
+                        "zone_id": int(zone_id),
+                        "position": json.dumps(canonical_position),
+                        "last_updated": datetime.utcnow().isoformat(sep=' '),
+                        "scene_model": device.get("scene_model", "procedural"),
+                    },
+                )
                 continue
 
             conn.execute(
                 text(
                     "INSERT INTO digital_twin_devices "
-                    "(tenant_id, zone_id, device_id, name, kind, device_type, adapter_type, status, position, state, simulation_enabled, control_mode, automation_policy, last_updated, created_at) "
-                    "VALUES (:tenant_id, :zone_id, :device_id, :name, :kind, :device_type, :adapter_type, :status, :position, :state, :simulation_enabled, :control_mode, :automation_policy, :last_updated, :created_at)"
+                    "(tenant_id, zone_id, device_id, name, kind, device_type, adapter_type, status, position, position_configured, spatial_status, coordinate_system, length_unit, scene_model, state, simulation_enabled, control_mode, automation_policy, last_updated, created_at) "
+                    "VALUES (:tenant_id, :zone_id, :device_id, :name, :kind, :device_type, :adapter_type, :status, :position, TRUE, 'inferred', 'estate-local', 'm', :scene_model, :state, :simulation_enabled, :control_mode, :automation_policy, :last_updated, :created_at)"
                 ),
                 {
                     "tenant_id": tenant_id,
@@ -575,9 +706,10 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
                     "device_type": device["device_type"],
                     "adapter_type": device.get("adapter_type", "simulation"),
                     "status": "online",
-                    "position": json.dumps(device.get("position", {"x": 0.0, "y": 0.0, "z": 0.0})),
+                    "position": json.dumps(canonical_position),
+                    "scene_model": device.get("scene_model", "procedural"),
                     "state": json.dumps(device.get("state", {})),
-                    "simulation_enabled": 1,
+                    "simulation_enabled": True,
                     "control_mode": device.get("control_mode", "automation"),
                     "automation_policy": json.dumps(device.get("automation_policy", {})),
                     "last_updated": datetime.utcnow().isoformat(sep=' '),
@@ -587,12 +719,16 @@ def _seed_canonical_estate_snapshot(tenant_id: int, fallback_zone_id: int | None
 
     from backend.services.domain_simulation import seed_demo_resource_data
 
-    with SessionLocal() as db:
+    # The domain seed flushes its ORM changes without committing a caller-owned transaction.
+    session = (
+        SessionLocal() if connection is None else Session(bind=connection, join_transaction_mode="rollback_only")
+    )
+    with session as db:
         seed_demo_resource_data(db, tenant_id)
 
 
 def _create_sqlite_backup() -> str | None:
-    """Create a consistent SQLite snapshot and retain only the latest two copies."""
+    """Create a consistent SQLite snapshot and retain only the latest three copies."""
     if not settings.database_url.startswith("sqlite"):
         return None
 
@@ -637,7 +773,7 @@ def _create_sqlite_backup() -> str | None:
         key=lambda path: (path.stat().st_mtime_ns, path.name),
         reverse=True,
     )
-    for old_backup in backups[2:]:
+    for old_backup in backups[3:]:
         old_backup.unlink()
     for stale_temporary in backup_dir.iterdir():
         if stale_temporary.is_file() and temporary_pattern.fullmatch(stale_temporary.name):
@@ -646,8 +782,16 @@ def _create_sqlite_backup() -> str | None:
 
 
 def init_db():
-    """Initialize database - create all tables."""
-    Base.metadata.create_all(bind=engine)
+    """Prepare local schemas or verify the production Alembic schema exists."""
+    if settings.environment == "prod":
+        with engine.connect() as connection:
+            if not inspect(connection).has_table("alembic_version"):
+                raise RuntimeError(
+                    "Production database schema is missing Alembic migrations; "
+                    "run `alembic upgrade head` before starting the API."
+                )
+    else:
+        Base.metadata.create_all(bind=engine)
     if settings.database_url.startswith('sqlite'):
         try:
             _ensure_audit_log_tenant_column_sqlite()
@@ -671,6 +815,8 @@ def init_db():
     try:
         _seed_default_tenant_and_sample_data()
     except Exception as exc:
+        if settings.environment == "prod":
+            raise
         logging.getLogger(__name__).warning("Failed to seed default tenant and sample data: %s", exc)
 
     if settings.database_url.startswith('sqlite'):

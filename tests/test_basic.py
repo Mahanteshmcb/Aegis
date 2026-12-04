@@ -52,9 +52,17 @@ def test_logout_revokes_session_and_records_session_duration(client, test_db):
     assert logout_response.json()["session_duration_seconds"] >= 0
     db = test_db()
     try:
-        session = db.query(UserSession).filter_by(user_id=register_response.json()["id"]).one()
+        session = db.query(UserSession).filter_by(
+            user_id=register_response.json()["id"],
+            token_type="access",
+        ).one()
+        refresh_session = db.query(UserSession).filter_by(
+            user_id=register_response.json()["id"],
+            token_type="refresh",
+        ).one()
         audit = db.query(AuditLog).filter_by(event_type="user_logout", actor_user_id=session.user_id).one()
         assert session.revoked is True
+        assert refresh_session.revoked is True
         assert audit.actor_email == email
         assert audit.entity_type == "session"
         assert audit.outcome == "success"
@@ -229,7 +237,11 @@ def test_token_refresh(client):
     tokens = resp.json()
     refresh_token = tokens["refresh_token"]
     # Use refresh token
-    resp_refresh = client.post("/api/v1/auth/refresh", json={"refresh_token": refresh_token})
+    resp_refresh = client.post(
+        "/api/v1/auth/refresh",
+        json={"refresh_token": refresh_token},
+        headers={"X-CSRF-Token": client.cookies.get("aegis_csrf", "")},
+    )
     assert resp_refresh.status_code == 200
     new_tokens = resp_refresh.json()
     assert "access_token" in new_tokens

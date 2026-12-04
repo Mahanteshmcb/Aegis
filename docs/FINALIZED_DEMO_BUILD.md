@@ -98,6 +98,10 @@ It is used by the estate visualization, digital-twin scene, and 3D editor.
 
 The first realistic architectural layer is the Poly Haven Modular Factory Facade, a CC0 glTF asset used for the R&D/workshop area. Its geometry, textures, and license record are stored under `frontend/public/assets/polyhaven/modular_factory_facade`. The loader is isolated in `frontend/components/3d/RealisticArchitectureAsset.js`; replace its `FACTORY_URL` and scale with a customer-owned Blender `.glb` without changing the Aegis data or automation layers.
 
+The bundled CC0 equipment set also includes two CCTV models, a retro multimeter, ceiling fan, modular pipe-and-valve assembly, exterior HVAC unit, portable generator, and covered car under `frontend/public/assets/polyhaven`. Kenney Nature Kit models are individually available in the scene-asset catalog for trees, shrubs, rocks, corn, and wheat. Each downloaded asset retains a source/license record. The three-acre starter site saves these as separate estate hierarchy nodes, so their placements are tenant-scoped database data rather than renderer-only scenery.
+
+The site-layout view draws its footprint from the saved estate dimensions and includes the planning-context label. The outline and all starter placements are inferred, not a survey. Operational devices with an automatic scene model use a type-specific visual where available; customers can also select explicit CC0 models. Linked devices sync spatial edits through the backend. Model geometry is illustrative: camera models have no live video feed, sensor readings are synthetic in simulation mode, and equipment models do not enable physical control.
+
 ## 5. 3D Editor Capabilities
 
 The `/3d-scene` route is the environment workspace for administrator-led configuration.
@@ -110,13 +114,17 @@ Current capabilities:
 - Entity selection and hover state
 - Entity property editing
 - Position and rotation editing
-- Model filename selection and persistence
+- Type-specific model defaults and explicit model selection
+- Reviewed CC0 asset catalog with separate persisted instances
+- Category-based catalog browsing and persisted asset placement/editing
+- Editable, persisted simulated sensor readings and manual simulation advancement
+- Full-estate footprint and camera framing from saved site dimensions
 - Entity deletion
 - Center and follow camera controls
 - Realtime scene entity updates through Socket.IO
 - Customer-specific scene data through tenant-aware APIs
 
-Scene entities are persisted in the `scene_entities` table. The selected model is persisted by the `model` field added in migration `0009_scene_entity_model.py`.
+The active site layout is persisted as tenant-scoped `Estate` and `EstateNode` records; operational devices are persisted as `DigitalTwinDevice` records. A layout node may link to a canonical device, and spatial edits to linked nodes update both records with revision checks. Estate changes create database audit records and submit audit hashes through the blockchain connector when it is configured and connected. In offline simulation mode, database persistence still works but no blockchain transaction is claimed.
 
 The customer layout foundation is available through:
 
@@ -228,6 +236,7 @@ Only use assets whose license permits commercial modification and distribution.
 Approved current source:
 
 - Kenney Nature Kit: Creative Commons Zero (CC0)
+- Poly Haven: CC0 1.0 Universal; see the per-asset `ASSET_LICENSE.md` records under `frontend/public/assets/polyhaven`
 
 For future assets, retain a manifest containing:
 

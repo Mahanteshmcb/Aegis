@@ -8,7 +8,7 @@ export default function WeatherObservationCard() {
   const [observations, setObservations] = useState([]);
   const [message, setMessage] = useState('');
 
-  const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+  const token = null;
 
   const fetchObservations = async () => {
     setLoading(true);

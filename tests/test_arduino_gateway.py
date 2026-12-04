@@ -8,6 +8,7 @@ from backend.device_adapters import (
     DeviceCommand,
     DeviceContext,
 )
+from backend.models.digital_twin import DigitalTwinDevice
 from hardware.arduino_mega_led.gateway import create_gateway_app
 
 
@@ -286,6 +287,41 @@ def test_gateway_requires_loopback_http_and_strong_token():
         ArduinoGatewayAdapter("http://127.0.0.1:8765", "short", DEVICE_ID)
 
 
+def test_main_only_registers_arduino_gateway_when_explicitly_enabled(monkeypatch):
+    from pydantic import SecretStr
+
+    import backend.main as main
+    from backend.device_adapters import AdapterRegistry
+
+    registry = AdapterRegistry()
+    monkeypatch.setattr("backend.device_adapters.adapter_registry", registry)
+    monkeypatch.setattr(main.settings, "arduino_gateway_enabled", False)
+    monkeypatch.setattr(main.settings, "arduino_gateway_token", SecretStr(TOKEN))
+
+    main._configure_arduino_gateway()
+    assert registry.available_adapter_types() == ["simulation"]
+
+    monkeypatch.setattr(main.settings, "arduino_gateway_enabled", True)
+    with pytest.raises(RuntimeError, match="AEGIS_PHYSICAL_CONTROL_ENABLED"):
+        main._configure_arduino_gateway()
+    assert registry.available_adapter_types() == ["simulation"]
+
+    monkeypatch.setattr(main.settings, "physical_control_enabled", True)
+    main._configure_arduino_gateway()
+    assert registry.available_adapter_types() == ["serial", "simulation"]
+
+
+def test_enabled_arduino_gateway_requires_a_token(monkeypatch):
+    import backend.main as main
+
+    monkeypatch.setattr(main.settings, "physical_control_enabled", True)
+    monkeypatch.setattr(main.settings, "arduino_gateway_enabled", True)
+    monkeypatch.setattr(main.settings, "arduino_gateway_token", None)
+
+    with pytest.raises(RuntimeError, match="TOKEN is required"):
+        main._configure_arduino_gateway()
+
+
 def test_twin_rejects_unmapped_serial_device_ids(client, test_db, monkeypatch):
     monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
     response = client.post("/api/v1/digital-twin/devices", headers={
@@ -307,11 +343,15 @@ def test_gateway_settings_load_from_aegis_environment_names(monkeypatch):
 
     monkeypatch.setenv("AEGIS_ARDUINO_GATEWAY_TOKEN", TOKEN)
     monkeypatch.setenv("AEGIS_ARDUINO_GATEWAY_URL", "http://localhost:8765")
+    monkeypatch.setenv("AEGIS_ARDUINO_GATEWAY_ENABLED", "true")
+    monkeypatch.setenv("AEGIS_PHYSICAL_CONTROL_ENABLED", "true")
     settings = Settings(_env_file=None)
 
     assert settings.arduino_gateway_token is not None
     assert settings.arduino_gateway_token.get_secret_value() == TOKEN
     assert settings.arduino_gateway_url == "http://localhost:8765"
+    assert settings.arduino_gateway_enabled is True
+    assert settings.physical_control_enabled is True
 
 
 def test_aegis_control_route_persists_only_confirmed_gateway_state(
@@ -342,6 +382,7 @@ def test_aegis_control_route_persists_only_confirmed_gateway_state(
     monkeypatch.setattr("backend.routers.digital_twin.SessionLocal", test_db)
     monkeypatch.setattr("backend.routers.digital_twin.adapter_registry", registry)
     monkeypatch.setattr("backend.device_adapters.adapter_registry", registry)
+    monkeypatch.setattr("backend.device_adapters.settings.physical_control_enabled", True)
     headers = {"Authorization": "Bearer test-token"}
     created = client.post("/api/v1/digital-twin/devices", headers=headers, json={
         "device_id": DEVICE_ID,
@@ -353,11 +394,16 @@ def test_aegis_control_route_persists_only_confirmed_gateway_state(
         "state": {"output": "idle"},
     })
     assert created.status_code == 200, created.text
+    db = test_db()
+    device = db.query(DigitalTwinDevice).filter_by(device_id=DEVICE_ID).one()
+    device.commissioned = True
+    db.commit()
+    db.close()
 
     on_response = client.post(
         f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
         headers=headers,
-        json={"command": "on"},
+        json={"command": "on", "confirmed": True},
     )
     assert on_response.status_code == 200, on_response.text
     assert on_response.json()["state"]["output"] == "active"
@@ -366,7 +412,7 @@ def test_aegis_control_route_persists_only_confirmed_gateway_state(
     off_response = client.post(
         f"/api/v1/digital-twin/devices/{created.json()['id']}/control",
         headers=headers,
-        json={"command": "off"},
+        json={"command": "off", "confirmed": True},
     )
     assert off_response.status_code == 200, off_response.text
     assert off_response.json()["state"]["output"] == "idle"

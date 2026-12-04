@@ -44,6 +44,48 @@ from ai.protos.robotics_pb2_grpc import (
 )
 
 logger = logging.getLogger(__name__)
+GRPC_TEST_HOST = "127.0.0.1"
+GRPC_TEST_PORT = 0
+
+
+def _start_test_server(server):
+    global GRPC_TEST_PORT
+    GRPC_TEST_PORT = server.add_insecure_port(f"{GRPC_TEST_HOST}:0")
+    if not GRPC_TEST_PORT:
+        raise RuntimeError("Unable to bind the gRPC integration test server")
+    server.start()
+
+
+def _channel():
+    return grpc.insecure_channel(f"{GRPC_TEST_HOST}:{GRPC_TEST_PORT}")
+
+
+def _iterate_async_generator(async_generator):
+    loop = asyncio.new_event_loop()
+    try:
+        while True:
+            try:
+                yield loop.run_until_complete(async_generator.__anext__())
+            except StopAsyncIteration:
+                break
+    finally:
+        loop.run_until_complete(async_generator.aclose())
+        loop.close()
+
+
+class SyncMycelialProbeService(MockMycelialProbeService):
+    def StreamMycelialData(self, request, context):
+        yield from _iterate_async_generator(
+            super().StreamMycelialData(request, context)
+        )
+
+
+class SyncAcousticPestMonitorService(MockAcousticPestMonitorService):
+    def StreamAcousticData(self, request, context):
+        yield from _iterate_async_generator(
+            super().StreamAcousticData(request, context)
+        )
+
 
 class TestGRPCIntegration:
     """Comprehensive integration tests for gRPC contracts"""
@@ -54,8 +96,8 @@ class TestGRPCIntegration:
         server = grpc.server(futures.ThreadPoolExecutor(max_workers=10))
 
         # Add sensor services
-        mycelial_service = MockMycelialProbeService()
-        acoustic_service = MockAcousticPestMonitorService()
+        mycelial_service = SyncMycelialProbeService()
+        acoustic_service = SyncAcousticPestMonitorService()
         management_service = MockSensorManagementService()
 
         add_MycelialProbeServiceServicer_to_server(mycelial_service, server)
@@ -67,9 +109,8 @@ class TestGRPCIntegration:
         # add_AgriSwarmServiceServicer_to_server(swarm_service, server)
         # add_CanopyDroneServiceServicer_to_server(drone_service, server)
 
-        server.add_insecure_port('[::]:50051')
-        server.start()
-        logger.info("gRPC server started on port 50051")
+        _start_test_server(server)
+        logger.info("gRPC server started on port %s", GRPC_TEST_PORT)
 
         yield server
 
@@ -106,7 +147,7 @@ class TestGRPCIntegration:
         fleet.add_robot(MockAgriSwarmBot("swarm_002"))
         fleet.add_robot(MockCanopyDrone("drone_001"))
 
-        fleet.connect_all("localhost", 50051)
+        fleet.connect_all(GRPC_TEST_HOST, GRPC_TEST_PORT)
         fleet.start_fleet_simulation(update_interval=1.0)
         logger.info("Robotic fleet simulation started")
 
@@ -119,7 +160,7 @@ class TestGRPCIntegration:
     def test_sensor_registration_and_streaming(self, grpc_server, sensor_simulators):
         """Test sensor registration and real-time data streaming"""
         # Create gRPC client
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -216,7 +257,7 @@ class TestGRPCIntegration:
 
     def test_sensor_health_monitoring(self, grpc_server, sensor_simulators):
         """Test sensor health monitoring and status reporting"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -243,7 +284,7 @@ class TestGRPCIntegration:
 
     def test_sensor_calibration(self, grpc_server, sensor_simulators):
         """Test sensor calibration procedures"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -269,7 +310,7 @@ class TestGRPCIntegration:
 
     def test_emergency_shutdown(self, grpc_server, sensor_simulators):
         """Test emergency shutdown procedures"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -294,7 +335,7 @@ class TestGRPCIntegration:
 
         def stream_sensor_data(sensor_id: str, simulator_type: SensorType, position: dict, zone_id: int):
             """Helper function to stream data from a single sensor"""
-            channel = grpc.insecure_channel('localhost:50051')
+            channel = _channel()
 
             try:
                 if simulator_type == SensorType.MYCELIAL_PROBE:
@@ -355,7 +396,7 @@ class TestGRPCIntegration:
 
     def test_sensor_network_resilience(self, grpc_server, sensor_simulators):
         """Test sensor network resilience and error handling"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -376,7 +417,7 @@ class TestGRPCIntegration:
 
     def test_sensor_data_throughput(self, grpc_server, sensor_simulators):
         """Test sensor data throughput and performance"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -401,7 +442,7 @@ class TestGRPCIntegration:
 
     def test_bulk_sensor_operations(self, grpc_server, sensor_simulators):
         """Test bulk sensor operations and management"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         management_stub = SensorManagementServiceStub(channel)
 
         try:
@@ -452,9 +493,8 @@ class TestSecurityValidation:
         add_AcousticPestMonitorServiceServicer_to_server(acoustic_service, server)
         add_SensorManagementServiceServicer_to_server(management_service, server)
 
-        server.add_insecure_port('[::]:50051')
-        server.start()
-        logger.info("gRPC server started on port 50051")
+        _start_test_server(server)
+        logger.info("gRPC server started on port %s", GRPC_TEST_PORT)
 
         yield server
 
@@ -469,7 +509,7 @@ class TestSecurityValidation:
 
     def test_input_validation(self, grpc_server):
         """Test input validation and sanitization"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         mycelial_stub = MycelialProbeServiceStub(channel)
 
         try:
@@ -506,9 +546,8 @@ class TestPerformanceValidation:
         add_AcousticPestMonitorServiceServicer_to_server(acoustic_service, server)
         add_SensorManagementServiceServicer_to_server(management_service, server)
 
-        server.add_insecure_port('[::]:50051')
-        server.start()
-        logger.info("gRPC server started on port 50051")
+        _start_test_server(server)
+        logger.info("gRPC server started on port %s", GRPC_TEST_PORT)
 
         yield server
 
@@ -518,7 +557,7 @@ class TestPerformanceValidation:
     def test_connection_pooling(self, grpc_server):
         """Test connection pooling and reuse"""
         # Create multiple channels
-        channels = [grpc.insecure_channel('localhost:50051') for _ in range(10)]
+        channels = [_channel() for _ in range(10)]
         stubs = [SensorManagementServiceStub(ch) for ch in channels]
 
         try:
@@ -573,7 +612,7 @@ class TestPerformanceValidation:
 
     def test_error_recovery(self, grpc_server):
         """Test error recovery and resilience"""
-        channel = grpc.insecure_channel('localhost:50051')
+        channel = _channel()
         mycelial_stub = MycelialProbeServiceStub(channel)
 
         try:
@@ -581,7 +620,7 @@ class TestPerformanceValidation:
             channel.close()
 
             # Reconnect
-            channel = grpc.insecure_channel('localhost:50051')
+            channel = _channel()
             mycelial_stub = MycelialProbeServiceStub(channel)
 
             # Should work after reconnection

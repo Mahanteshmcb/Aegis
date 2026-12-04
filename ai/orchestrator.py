@@ -2,7 +2,6 @@
 # Succession & Orchestration Engine for Autonomous Agricultural Management
 
 import asyncio
-import inspect
 import json
 import logging
 import random
@@ -171,8 +170,8 @@ class SuccessionOrchestrationEngine:
             # Prioritize and schedule triggers
             await self._prioritize_and_schedule_triggers(new_triggers)
 
-            # Execute high-priority triggers
-            await self._execute_pending_triggers()
+            # Keep generated triggers advisory until they pass the authorized command pipeline.
+            self._retain_pending_triggers()
 
             # Update succession plans
             await self._update_succession_plans(zone_id, context)
@@ -383,31 +382,17 @@ class SuccessionOrchestrationEngine:
                       t.crop_instance_id == trigger.crop_instance_id
                       for t in self.active_triggers):
                 self.active_triggers.append(trigger)
-                logger.info(f"Scheduled trigger: {trigger.event_type} for zone {trigger.zone_id}")
+                logger.info(f"Recorded advisory trigger: {trigger.event_type} for zone {trigger.zone_id}")
 
-    async def _execute_pending_triggers(self):
-        """Execute high-priority pending triggers."""
-        # Execute triggers with priority >= 8
-        high_priority = [t for t in self.active_triggers if t.priority >= 8]
-
-        for trigger in high_priority:
-            try:
-                await self._execute_trigger(trigger)
-                self.active_triggers.remove(trigger)
-                logger.info(f"Executed trigger: {trigger.event_type}")
-            except Exception as e:
-                logger.error(f"Failed to execute trigger {trigger.event_type}: {e}")
-
-    async def _execute_trigger(self, trigger: OrchestrationTrigger):
-        """Execute a specific trigger by dispatching robotic actions."""
-        for action in trigger.robotic_actions:
-            result = self.robotics.dispatch_action(
-                action_type=action.value,
-                zone_id=trigger.zone_id,
-                parameters=trigger.parameters
-            )
-            if inspect.isawaitable(result):
-                await result
+    def _retain_pending_triggers(self):
+        """Retain generated actions as advisory triggers; never dispatch them."""
+        for trigger in self.active_triggers:
+            if trigger.priority >= 8:
+                logger.info(
+                    "High-priority trigger retained for operator review: %s in zone %s",
+                    trigger.event_type,
+                    trigger.zone_id,
+                )
 
     async def _update_succession_plans(self, zone_id: int, context: DecisionContext):
         """Update succession plans based on current context and outcomes."""

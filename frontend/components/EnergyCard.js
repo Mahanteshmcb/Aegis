@@ -13,7 +13,7 @@ export default function EnergyCard() {
   const [saved, setSaved] = useState(false);
   const [showSmartSchedule, setShowSmartSchedule] = useState(false);
 
-  const token = typeof window !== 'undefined' ? localStorage.getItem('aegis_token') : null;
+  const token = null;
 
   const handleSavePolicy = async (p) => {
     setSaving(true);

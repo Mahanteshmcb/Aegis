@@ -37,6 +37,8 @@ class SensorInfoResponse(BaseModel):
     capabilities: Dict[str, Any]
 
 class SensorNetworkHealthResponse(BaseModel):
+    connected: bool
+    source: str
     total_sensors: int
     active_sensors: int
     offline_sensors: int
@@ -129,7 +131,12 @@ async def register_sensor(request: SensorRegistrationRequest,
             request.sensor_id,
             sensor_type,
             request.zone_id,
-            position
+            position,
+            tenant_id=(
+                current_user.tenant_id
+                if hasattr(current_user, "tenant_id")
+                else int(current_user["tenant_id"])
+            ),
         )
 
         if success:
@@ -155,7 +162,10 @@ async def register_sensor(request: SensorRegistrationRequest,
         raise HTTPException(status_code=500, detail=f"Registration failed: {str(e)}")
 
 @router.get("/network/health", summary="Get IoT Sensor Network Health")
-async def get_network_health(sensor_conn: SensorConnector = Depends(get_sensor_conn)):
+async def get_network_health(
+    sensor_conn: SensorConnector = Depends(get_sensor_conn),
+    current_user=Depends(get_current_user),
+):
     """
     Get comprehensive health status of the IoT sensor network.
 
@@ -163,9 +173,16 @@ async def get_network_health(sensor_conn: SensorConnector = Depends(get_sensor_c
     for specialized IoT sensors (mycelial probes, acoustic monitors, etc.).
     """
     try:
-        health = await sensor_conn.get_sensor_network_health()
+        tenant_id = (
+            current_user.tenant_id
+            if hasattr(current_user, "tenant_id")
+            else int(current_user["tenant_id"])
+        )
+        health = await sensor_conn.get_sensor_network_health(tenant_id=tenant_id)
 
         return SensorNetworkHealthResponse(
+            connected=sensor_conn.connected,
+            source="configured_grpc_service" if sensor_conn.connected else "unavailable",
             total_sensors=health.total_sensors,
             active_sensors=health.active_sensors,
             offline_sensors=health.offline_sensors,
@@ -191,7 +208,8 @@ async def get_network_health(sensor_conn: SensorConnector = Depends(get_sensor_c
 
 @router.get("/zone/{zone_id}", summary="Get Zone IoT Sensors")
 async def get_zone_sensors(zone_id: int, sensor_type: Optional[str] = None,
-                          sensor_conn: SensorConnector = Depends(get_sensor_conn)):
+                          sensor_conn: SensorConnector = Depends(get_sensor_conn),
+                          current_user=Depends(get_current_user)):
     """
     Get all IoT sensors deployed in a specific zone.
 
@@ -214,7 +232,16 @@ async def get_zone_sensors(zone_id: int, sensor_type: Optional[str] = None,
             if sensor_enum:
                 sensor_types = [sensor_enum]
 
-        zone_response = await sensor_conn.get_zone_sensors(zone_id, sensor_types)
+        tenant_id = (
+            current_user.tenant_id
+            if hasattr(current_user, "tenant_id")
+            else int(current_user["tenant_id"])
+        )
+        zone_response = await sensor_conn.get_zone_sensors(
+            zone_id,
+            sensor_types,
+            tenant_id=tenant_id,
+        )
 
         sensors = []
         for sensor in zone_response.sensors:

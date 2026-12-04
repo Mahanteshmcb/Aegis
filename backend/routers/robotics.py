@@ -14,19 +14,30 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
-from backend.dependencies import get_current_user, get_db
+from backend.dependencies import get_current_user, get_db, require_permission
 from backend.config import settings
+from backend.grpc_security import grpc_tls_settings_from_config, is_loopback_host
 from backend.blockchain_connector import get_blockchain_connector
-from backend.audit_utils import record_audit_event
+from backend.audit_utils import record_actor_audit_event, record_audit_event
 from backend import crud, models_db, schemas
+from backend.models.digital_twin import DigitalTwinDevice
+from backend.services.automation_scheduler import check_safety_for_tenant
+from backend.services.device_safety import (
+    command_audit_details,
+    command_block_reason,
+    command_parameters_block_reason,
+    command_requires_confirmation,
+    reserve_command_slot,
+)
 
 project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-from ai.robotics_connector import RoboticsConnector
+from ai.robotics_connector import OPERATION_TYPE_MAP, RoboticsConnector
 from ai.task_scheduler import RoboticTask, TaskScheduler
 
 router = APIRouter(prefix="/api/v1/robotics", tags=["Robotics"])
@@ -48,6 +59,7 @@ def get_robotics_connector() -> RoboticsConnector:
             keepalive_timeout_ms=settings.grpc_keepalive_timeout_ms,
             max_concurrent_streams=settings.grpc_max_concurrent_streams,
             compression_enabled=settings.grpc_compression_enabled,
+            tls=grpc_tls_settings_from_config(settings),
         )
     return _robotics_connector
 
@@ -65,6 +77,178 @@ def _record_robot_audit(db: Session, blockchain, tenant_id: int, event_type: str
     record_audit_event(db, blockchain, tenant_id, event_type, metadata)
 
 
+def _record_robot_actor_decision(
+    db: Session,
+    actor: dict,
+    event_type: str,
+    robot_id: str,
+    details: Dict[str, Any],
+    outcome: str,
+) -> None:
+    record_actor_audit_event(
+        db,
+        actor["tenant_id"],
+        actor,
+        event_type,
+        "digital_twin_robot",
+        robot_id,
+        details,
+        blockchain=get_blockchain_connector(),
+        outcome=outcome,
+    )
+
+
+def _robot_block_category(db: Session, tenant_id: int, exc: HTTPException) -> str:
+    if exc.status_code == 423:
+        return "safety" if check_safety_for_tenant(db, tenant_id)[0] else "interlock"
+    if exc.status_code == 428:
+        return "confirmation"
+    if exc.status_code == 429:
+        return "rate_limit"
+    if exc.status_code == 403:
+        return "authorization"
+    if exc.status_code == 404:
+        return "availability"
+    if exc.status_code == 409:
+        return "authority" if "control mode" in str(exc.detail).lower() else "configuration"
+    return "command"
+
+
+def _ensure_robot_command_safety(
+    db: Session,
+    tenant_id: int,
+    robot_id: str | None = None,
+    allowed_control_modes: set[str] | None = None,
+) -> DigitalTwinDevice | None:
+    safety_result = check_safety_for_tenant(db, tenant_id)
+    if safety_result[0]:
+        raise HTTPException(
+            status_code=423,
+            detail=f"Command blocked by safety: {safety_result[1]}",
+        )
+    if robot_id is None:
+        return
+    device = _get_tenant_robot_device(db, tenant_id, robot_id)
+    block = command_block_reason(
+        db,
+        device,
+        tenant_id,
+        allowed_control_modes=allowed_control_modes,
+        safety_result=safety_result,
+    )
+    if block:
+        category, reason = block
+        raise HTTPException(
+            status_code=423 if category in {"interlock", "safety"} else 409,
+            detail=reason,
+        )
+    return device
+
+
+def _get_tenant_robot_device(
+    db: Session,
+    tenant_id: int,
+    robot_id: str,
+) -> DigitalTwinDevice:
+    identities = [DigitalTwinDevice.device_id == str(robot_id)]
+    if str(robot_id).isdigit():
+        identities.append(DigitalTwinDevice.id == int(robot_id))
+    device = db.query(DigitalTwinDevice).filter(
+        DigitalTwinDevice.tenant_id == tenant_id,
+        DigitalTwinDevice.kind == "robot",
+        or_(*identities),
+    ).first()
+    if device is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Robot is not registered to this tenant's digital twin",
+        )
+    return device
+
+
+def _numeric_robot_parameters(value: Any, prefix: str = "") -> Dict[str, int | float]:
+    parameters: Dict[str, int | float] = {}
+    if isinstance(value, dict):
+        for key, child in value.items():
+            path = f"{prefix}.{key}" if prefix else str(key)
+            parameters.update(_numeric_robot_parameters(child, path))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            path = f"{prefix}.{index}" if prefix else str(index)
+            parameters.update(_numeric_robot_parameters(child, path))
+    elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        if prefix:
+            parameters[prefix] = value
+    return parameters
+
+
+def _robot_operation_block_reason(device: DigitalTwinDevice, operation: str, parameters: dict):
+    normalized = operation.strip().upper()
+    if normalized != "NAVIGATE" and normalized not in OPERATION_TYPE_MAP:
+        return "command", f"Unsupported robot operation: {normalized or '(empty)'}"
+    policy = device.automation_policy if isinstance(device.automation_policy, dict) else {}
+    allowed = policy.get("allowed_robot_operations")
+    if isinstance(allowed, list) and normalized not in {
+            str(item).upper() for item in allowed
+    }:
+        return "configuration", "Robot operation is not explicitly enabled by device policy"
+    if device.adapter_type != "simulation" and not isinstance(allowed, list):
+        return "configuration", "Robot operation is not explicitly enabled by device policy"
+    bounds_block = command_parameters_block_reason(device, parameters)
+    if bounds_block:
+        return bounds_block
+    return None
+
+
+def _robot_command_acknowledged(result: Dict[str, Any]) -> bool:
+    if result.get("source") == "fallback":
+        return False
+    status = str(result.get("status", "")).lower()
+    return (
+        status in {"accepted", "success"}
+        and result.get("accepted", True) is True
+        and result.get("confirmed", True) is True
+    )
+
+
+def _record_legacy_robot_command_failure(
+    db: Session,
+    actor: dict,
+    robot_id: str,
+    command: str,
+    result: Dict[str, Any],
+    reason: str,
+) -> None:
+    _record_robot_actor_decision(
+        db,
+        actor,
+        f"robot_{command.lower()}_failed",
+        robot_id,
+        command_audit_details(
+            db,
+            actor["tenant_id"],
+            command_id=f"{command.lower()}:{uuid.uuid4()}",
+            command=command,
+            decision="failed",
+            category="service_unavailable" if result.get("source") == "fallback" else "invalid_acknowledgment",
+            reason=reason,
+            acknowledgment={"status": "invalid", "response": result},
+        ),
+        "failure",
+    )
+
+
+def _require_grpc_connection(connector: RoboticsConnector, operation: str) -> None:
+    if not connector.is_connected:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Robotics gRPC service is unavailable; {operation} was not dispatched",
+        )
+
+def _numeric_zone_id(zone_id: Optional[str]) -> int:
+    return int(zone_id) if zone_id and zone_id.isdecimal() else 0
+
+
 def _scheduled_task_to_dict(db_task: models_db.ScheduledRoboticTask) -> Dict[str, Any]:
     return {
         "task_id": db_task.task_id,
@@ -77,6 +261,7 @@ def _scheduled_task_to_dict(db_task: models_db.ScheduledRoboticTask) -> Dict[str
         "metadata": db_task.task_metadata or {},
         "timeout_seconds": db_task.timeout_seconds,
         "status": db_task.status,
+        "operator_confirmed": bool(db_task.operator_confirmed),
         "conflict_reason": db_task.conflict_reason,
         "enqueue_time": db_task.enqueue_time.isoformat() if db_task.enqueue_time else None,
         "assigned_time": db_task.assigned_time.isoformat() if db_task.assigned_time else None,
@@ -93,6 +278,7 @@ class RobotIdentityRequest(BaseModel):
     firmware_version: Optional[str] = None
     model_year: Optional[int] = None
     capabilities: Optional[Dict[str, str]] = {}
+    zone_id: Optional[int] = None
 
 class RobotHealthQuery(BaseModel):
     robot_id: str
@@ -106,6 +292,7 @@ class RoboticTaskRequest(BaseModel):
     task_detail: Optional[Dict[str, Any]] = {}
     timeout_seconds: Optional[int] = 60
     metadata: Optional[Dict[str, str]] = {}
+    confirmed: bool = False
 
 class ScheduledTaskRequest(BaseModel):
     task_id: str
@@ -116,6 +303,7 @@ class ScheduledTaskRequest(BaseModel):
     task_detail: Optional[Dict[str, Any]] = {}
     timeout_seconds: Optional[int] = 60
     metadata: Optional[Dict[str, str]] = {}
+    confirmed: bool = False
 
 class SensorDataPayload(BaseModel):
     robot_id: str
@@ -123,6 +311,7 @@ class SensorDataPayload(BaseModel):
     environment: Dict[str, Any]
     observations: Optional[List[str]] = []
     timestamp_ms: Optional[int] = None
+    zone_id: Optional[int] = None
 
 class Coordinate3D(BaseModel):
     x: float
@@ -134,10 +323,11 @@ class NavigationCommandRequest(BaseModel):
     robot_id: str
     destination: Coordinate3D
     waypoints: Optional[List[Coordinate3D]] = []
-    speed_percent: Optional[float] = 50.0
+    speed_percent: float = Field(default=50.0, ge=0, le=100)
     use_obstacles_map: Optional[bool] = False
     timeout_seconds: Optional[int] = 60
     zone_id: Optional[str] = None
+    confirmed: bool = False
 
 
 class StandardResponse(BaseModel):
@@ -162,8 +352,9 @@ async def robotics_health(current_user=Depends(get_current_user)):
     connector = get_robotics_connector()
     healthy = connector.health_check()
     return {
-        "status": "connected" if healthy else "fallback",
+        "status": "connected" if healthy else "disconnected",
         "connected": healthy,
+        "source": "simulated_service" if healthy else "unavailable",
         "service_address": connector.address,
     }
 
@@ -182,13 +373,15 @@ def robotics_integrations(current_user=Depends(get_current_user)):
         "fleet_grpc": {
             "address": connector.address,
             "connected": connector.is_connected,
+            "status": "connected" if connector.is_connected else "disconnected",
+            "transport_security": "loopback_only" if is_loopback_host(settings.robotics_host) else "mutual_tls",
             "description": "Aegis local simulated fleet contract; this is not a hardware connection.",
         },
         "vryndara_grpc": {
             "address": f"{settings.vryndara_host}:{settings.vryndara_port}",
             "connected": vryndara_connected,
             "status": "connected" if vryndara_connected else "offline",
-            "description": "Kernel status is checked over the configured Vryndara gRPC connection.",
+            "description": "Transport health only; authenticated tenant-scoped round trips are not independently verified.",
         },
         "ros2": {
             "runtime_available": ros2_available,
@@ -201,13 +394,18 @@ def robotics_integrations(current_user=Depends(get_current_user)):
 @router.post("/register", response_model=StandardResponse)
 async def register_robot(request: RobotIdentityRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "robot registration")
     result = connector.register_robot(
         robot_id=request.robot_id,
         robot_type=request.robot_type,
         firmware_version=request.firmware_version,
         model_year=request.model_year,
         capabilities=request.capabilities,
+        tenant_id=current_user["tenant_id"],
+        zone_id=request.zone_id or 0,
     )
+    if result.get("authenticated") is not True:
+        raise HTTPException(status_code=502, detail="Robotics service did not authenticate the robot")
     blockchain = get_blockchain_connector()
     _record_robot_audit(
         db,
@@ -232,52 +430,276 @@ async def register_robot(request: RobotIdentityRequest, current_user=Depends(get
 @router.post("/status", response_model=Dict[str, Any])
 async def get_robot_status(request: RobotHealthQuery, current_user=Depends(get_current_user)):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "robot status lookup")
     result = connector.get_robot_health(
         robot_id=request.robot_id,
         robot_type=request.robot_type,
+        tenant_id=current_user["tenant_id"],
     )
+    if result.get("source") == "fallback":
+        raise HTTPException(status_code=503, detail="Robotics status is unavailable")
     return result
 
 @router.post("/tasks", response_model=StandardResponse)
-async def send_robot_task(request: RoboticTaskRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+async def send_robot_task(
+    request: RoboticTaskRequest,
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
+    operation = request.operation_type.strip().upper()
+    device = None
+    confirmation_required = False
+    try:
+        device = _ensure_robot_command_safety(
+            db,
+            current_user["tenant_id"],
+            request.robot_id,
+            allowed_control_modes={"manual"},
+        )
+        if device is None:
+            raise HTTPException(status_code=404, detail="A registered robot is required")
+        confirmation_required = command_requires_confirmation(device, operation)
+        operation_block = _robot_operation_block_reason(
+            device,
+            operation,
+            _numeric_robot_parameters(request.task_detail or {}),
+        )
+        if operation_block:
+            category, reason = operation_block
+            raise HTTPException(
+                status_code=422 if category in {"command", "bounds"} else 409,
+                detail=reason,
+            )
+        if confirmation_required and not request.confirmed:
+            raise HTTPException(
+                status_code=428,
+                detail="Operator confirmation is required for this robot task",
+            )
+        rate_block = reserve_command_slot(
+            db, device, current_user["tenant_id"], operation
+        )
+        if rate_block:
+            raise HTTPException(status_code=429, detail=rate_block[1])
+    except HTTPException as exc:
+        category = _robot_block_category(db, current_user["tenant_id"], exc)
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_command_blocked",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.task_id,
+                    command=operation,
+                    parameters=request.task_detail or {},
+                    decision="blocked",
+                    category=category,
+                    reason=str(exc.detail),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                    rule_id=(
+                        check_safety_for_tenant(db, current_user["tenant_id"])[2]
+                        if category == "safety"
+                        else None
+                    ),
+                ),
+                "task_id": request.task_id,
+                "operation_type": operation,
+            },
+            "blocked",
+        )
+        raise
+
     connector = get_robotics_connector()
+    try:
+        _require_grpc_connection(connector, "robot task")
+    except HTTPException as exc:
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_command_failed",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.task_id,
+                    command=operation,
+                    parameters=request.task_detail or {},
+                    decision="failed",
+                    category="service_unavailable",
+                    reason=str(exc.detail),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                ),
+                "task_id": request.task_id,
+                "operation_type": operation,
+            },
+            "failure",
+        )
+        raise
+    navigation = (request.task_detail or {}).get("navigation")
     result = connector.send_task(
         task_id=request.task_id,
         robot_id=request.robot_id,
-        operation_type=request.operation_type,
+        operation_type=operation,
         priority=request.priority,
         task_detail=request.task_detail,
         timeout_seconds=request.timeout_seconds,
         metadata=request.metadata,
+        tenant_id=current_user["tenant_id"],
+        zone_id=_numeric_zone_id(
+            (navigation.get("zone_id") if isinstance(navigation, dict) else None)
+            or (request.metadata or {}).get("zone_id")
+        ),
     )
-    blockchain = get_blockchain_connector()
-    _record_robot_audit(
+    if (
+        result.get("source") == "fallback"
+        or result.get("task_id") != request.task_id
+        or result.get("result") != "SUCCESS"
+    ):
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_command_failed",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.task_id,
+                    command=operation,
+                    parameters=request.task_detail or {},
+                    decision="failed",
+                    category="invalid_acknowledgment",
+                    reason="Robotics service returned an unsuccessful or mismatched task result",
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                    acknowledgment={"status": "invalid", "response": result},
+                ),
+                "task_id": request.task_id,
+                "operation_type": operation,
+                "response": result,
+            },
+            "failure",
+        )
+        raise HTTPException(status_code=502, detail="Robotics service did not accept the task")
+    _record_robot_actor_decision(
         db,
-        blockchain,
-        current_user["tenant_id"],
+        current_user,
         "robot_task_dispatched",
+        request.robot_id,
         {
+            **command_audit_details(
+                db,
+                current_user["tenant_id"],
+                command_id=request.task_id,
+                command=operation,
+                parameters=request.task_detail or {},
+                decision="accepted",
+                confirmation_required=confirmation_required,
+                operator_confirmed=request.confirmed,
+                acknowledgment=result,
+            ),
             "task_id": request.task_id,
-            "robot_id": request.robot_id,
-            "operation_type": request.operation_type,
+            "operation_type": operation,
             "priority": request.priority,
             "task_detail": request.task_detail,
             "timeout_seconds": request.timeout_seconds,
             "metadata": request.metadata,
             "result": result,
         },
+        "success",
     )
     return {
-        "status": "success",
-        "message": "Task dispatched",
+        "status": "accepted",
+        "message": "Task accepted by the configured gRPC service; physical execution is not implied",
         "data": result,
     }
 
 @router.post("/schedule/enqueue", response_model=StandardResponse)
-async def enqueue_robot_task(request: ScheduledTaskRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+async def enqueue_robot_task(
+    request: ScheduledTaskRequest,
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
+    operation = request.operation_type.strip().upper()
+    device = None
+    confirmation_required = request.robot_id is None
+    try:
+        if operation not in OPERATION_TYPE_MAP:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported robot operation: {operation}",
+            )
+        if request.robot_id:
+            device = _ensure_robot_command_safety(
+                db,
+                current_user["tenant_id"],
+                request.robot_id,
+                allowed_control_modes={"automation"},
+            )
+            if device and (
+                device.adapter_type != "simulation" or not device.simulation_enabled
+            ):
+                raise HTTPException(
+                    status_code=409,
+                    detail="Legacy scheduled robotics tasks are restricted to simulation devices",
+                )
+        if device:
+            confirmation_required = command_requires_confirmation(device, operation)
+            operation_block = _robot_operation_block_reason(
+                device,
+                operation,
+                _numeric_robot_parameters(request.task_detail or {}),
+            )
+            if operation_block:
+                category, reason = operation_block
+                raise HTTPException(
+                    status_code=422 if category in {"command", "bounds"} else 409,
+                    detail=reason,
+                )
+        if confirmation_required and not request.confirmed:
+            raise HTTPException(
+                status_code=428,
+                detail="Operator confirmation is required for this scheduled robot task",
+            )
+    except HTTPException as exc:
+        category = _robot_block_category(db, current_user["tenant_id"], exc)
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_schedule_blocked",
+            request.robot_id or request.task_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.task_id,
+                    command=operation,
+                    parameters=request.task_detail or {},
+                    decision="blocked",
+                    category=category,
+                    reason=str(exc.detail),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                    rule_id=(
+                        check_safety_for_tenant(db, current_user["tenant_id"])[2]
+                        if category == "safety"
+                        else None
+                    ),
+                ),
+                "task_id": request.task_id,
+                "operation_type": operation,
+            },
+            "blocked",
+        )
+        raise
     scheduled_request = schemas.ScheduledTaskCreate(
         task_id=request.task_id,
-        operation_type=request.operation_type,
+        operation_type=operation,
         requested_robot_id=request.robot_id,
         zone_id=request.zone_id,
         priority=request.priority or 5,
@@ -285,10 +707,33 @@ async def enqueue_robot_task(request: ScheduledTaskRequest, current_user=Depends
         metadata=request.metadata or {},
         timeout_seconds=request.timeout_seconds or 60,
         status="pending",
+        operator_confirmed=request.confirmed,
     )
     try:
         db_task = crud.create_scheduled_task(db, scheduled_request, current_user["tenant_id"])
     except ValueError as err:
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_schedule_blocked",
+            request.robot_id or request.task_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.task_id,
+                    command=operation,
+                    parameters=request.task_detail or {},
+                    decision="blocked",
+                    category="availability",
+                    reason=str(err),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                ),
+                "task_id": request.task_id,
+            },
+            "blocked",
+        )
         raise HTTPException(status_code=409, detail=str(err))
 
     scheduler = get_task_scheduler()
@@ -306,12 +751,25 @@ async def enqueue_robot_task(request: ScheduledTaskRequest, current_user=Depends
     )
 
     blockchain = get_blockchain_connector()
-    _record_robot_audit(
+    record_actor_audit_event(
         db,
-        blockchain,
         current_user["tenant_id"],
+        current_user,
         "robot_task_scheduled",
+        "robot_task",
+        db_task.task_id,
         {
+            **command_audit_details(
+                db,
+                current_user["tenant_id"],
+                command_id=db_task.task_id,
+                command=operation,
+                parameters=db_task.task_detail or {},
+                decision="queued",
+                confirmation_required=confirmation_required,
+                operator_confirmed=db_task.operator_confirmed,
+                acknowledgment={"status": "queued"},
+            ),
             "task_id": db_task.task_id,
             "operation_type": db_task.operation_type,
             "requested_robot_id": db_task.requested_robot_id,
@@ -320,6 +778,8 @@ async def enqueue_robot_task(request: ScheduledTaskRequest, current_user=Depends
             "task_detail": db_task.task_detail,
             "metadata": db_task.task_metadata,
         },
+        blockchain=blockchain,
+        outcome="success",
     )
 
     queue_length = len(crud.list_scheduled_tasks(db, current_user["tenant_id"]))
@@ -328,6 +788,7 @@ async def enqueue_robot_task(request: ScheduledTaskRequest, current_user=Depends
         "message": "Task enqueued for scheduling",
         "data": {
             "task_id": db_task.task_id,
+            "command_id": db_task.task_id,
             "queue_length": queue_length,
         },
     }
@@ -350,13 +811,111 @@ async def get_scheduled_task_queue(current_user=Depends(get_current_user), db: S
     }
 
 @router.post("/schedule/assign", response_model=StandardResponse)
-async def assign_scheduled_tasks(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+async def assign_scheduled_tasks(
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
     db_tasks = crud.list_scheduled_tasks(db, current_user["tenant_id"], status="pending")
+    dispatchable_tasks = []
+    for db_task in db_tasks:
+        block_reason = None
+        block_category = None
+        robot = None
+        confirmation_required = not bool(db_task.requested_robot_id)
+        if not db_task.requested_robot_id:
+            block_reason = "A registered simulation robot must be selected before assignment"
+            block_category = "availability"
+        elif db_task.operation_type.upper() not in OPERATION_TYPE_MAP:
+            block_reason = f"Unsupported robot operation: {db_task.operation_type}"
+            block_category = "command"
+        else:
+            try:
+                robot = _ensure_robot_command_safety(
+                    db,
+                    current_user["tenant_id"],
+                    db_task.requested_robot_id,
+                    allowed_control_modes={"automation"},
+                )
+            except HTTPException as exc:
+                block_reason = str(exc.detail)
+                block_category = _robot_block_category(
+                    db, current_user["tenant_id"], exc
+                )
+        if block_reason is None and robot is not None:
+            if robot.adapter_type != "simulation" or not robot.simulation_enabled:
+                block_reason = "Legacy scheduled robotics tasks are restricted to simulation devices"
+                block_category = "configuration"
+            else:
+                confirmation_required = command_requires_confirmation(
+                    robot, db_task.operation_type
+                )
+                operation_block = _robot_operation_block_reason(
+                    robot,
+                    db_task.operation_type,
+                    _numeric_robot_parameters(db_task.task_detail or {}),
+                )
+                if operation_block:
+                    block_category, block_reason = operation_block
+                elif confirmation_required and not db_task.operator_confirmed:
+                    block_category = "confirmation"
+                    block_reason = (
+                        "Operator confirmation was not recorded for this scheduled robot task"
+                    )
+                else:
+                    rate_block = reserve_command_slot(
+                        db,
+                        robot,
+                        current_user["tenant_id"],
+                        db_task.operation_type,
+                    )
+                    if rate_block:
+                        block_category, block_reason = rate_block
+        if block_reason:
+            db_task.status = "conflicted"
+            db_task.conflict_reason = block_reason[:255]
+            db_task.updated_at = datetime.utcnow()
+            db.add(db_task)
+            record_actor_audit_event(
+                db,
+                current_user["tenant_id"],
+                current_user,
+                "robot_task_assignment_blocked",
+                "robot_task",
+                db_task.task_id,
+                {
+                    **command_audit_details(
+                        db,
+                        current_user["tenant_id"],
+                        command_id=db_task.task_id,
+                        command=db_task.operation_type,
+                        parameters=db_task.task_detail or {},
+                        decision="blocked",
+                        category=block_category or "availability",
+                        reason=block_reason,
+                        confirmation_required=confirmation_required,
+                        operator_confirmed=bool(db_task.operator_confirmed),
+                        rule_id=(
+                            check_safety_for_tenant(db, current_user["tenant_id"])[2]
+                            if block_category == "safety"
+                            else None
+                        ),
+                    ),
+                    "task_id": db_task.task_id,
+                    "robot_id": db_task.requested_robot_id,
+                    "operation_type": db_task.operation_type,
+                },
+                blockchain=get_blockchain_connector(),
+                outcome="blocked",
+            )
+        else:
+            dispatchable_tasks.append(db_task)
+    db.commit()
+
     task_map: Dict[str, models_db.ScheduledRoboticTask] = {}
     scheduler = TaskScheduler(get_robotics_connector())
     scheduler.queue = []
 
-    for db_task in db_tasks:
+    for db_task in dispatchable_tasks:
         robot_task = RoboticTask(
             task_id=db_task.task_id,
             operation_type=db_task.operation_type,
@@ -386,25 +945,68 @@ async def assign_scheduled_tasks(current_user=Depends(get_current_user), db: Ses
             assigned_robot_id=assigned_robot_id,
             conflict_reason=updated_task.conflict_reason,
         )
+        was_assigned = updated_task.status == "assigned"
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_task_assigned" if was_assigned else "robot_task_assignment_blocked",
+            updated_task.robot_id or db_task.requested_robot_id or db_task.task_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=updated_task.task_id,
+                    command=updated_task.operation_type,
+                    parameters=updated_task.task_detail or {},
+                    decision="assigned" if was_assigned else "blocked",
+                    category=None if was_assigned else "availability",
+                    reason=None if was_assigned else updated_task.conflict_reason,
+                    confirmation_required=command_requires_confirmation(
+                        db.query(DigitalTwinDevice).filter(
+                            DigitalTwinDevice.tenant_id == current_user["tenant_id"],
+                            DigitalTwinDevice.device_id == (
+                                updated_task.robot_id or db_task.requested_robot_id
+                            ),
+                            DigitalTwinDevice.kind == "robot",
+                        ).first(),
+                        updated_task.operation_type,
+                    ) if (updated_task.robot_id or db_task.requested_robot_id) else True,
+                    operator_confirmed=bool(db_task.operator_confirmed),
+                    acknowledgment={
+                        "status": "assigned" if was_assigned else "not_dispatched"
+                    },
+                ),
+                "task_id": updated_task.task_id,
+                "robot_id": updated_task.robot_id,
+            },
+            "success" if was_assigned else "blocked",
+        )
 
-    assigned_task_ids = [task["task_id"] for task in assigned]
+    assigned_task_ids = [
+        task["task_id"] for task in assigned if task.get("status") == "assigned"
+    ]
     queue_length = len(crud.list_scheduled_tasks(db, current_user["tenant_id"]))
-    blockchain = get_blockchain_connector()
-    _record_robot_audit(
+    record_actor_audit_event(
         db,
-        blockchain,
         current_user["tenant_id"],
+        current_user,
         "robot_task_assignment",
+        "robot_task_batch",
+        "scheduled",
         {
             "assigned_tasks": assigned_task_ids,
             "queue_length": queue_length,
+            "attempts": assigned,
+            "decision": "accepted" if assigned_task_ids else "blocked",
         },
+        blockchain=get_blockchain_connector(),
+        outcome="success" if assigned_task_ids else "blocked",
     )
     return {
         "status": "success",
         "message": "Pending scheduled tasks assigned",
         "data": {
-            "assigned_count": len(assigned),
+            "assigned_count": len(assigned_task_ids),
             "assigned_tasks": assigned,
             "queue_length": queue_length,
         },
@@ -453,8 +1055,105 @@ async def cancel_scheduled_task(task_id: str, current_user=Depends(get_current_u
     }
 
 @router.post("/navigate", response_model=StandardResponse)
-async def navigate_robot(request: NavigationCommandRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+async def navigate_robot(
+    request: NavigationCommandRequest,
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
+    parameters = {
+        "destination": request.destination.model_dump(),
+        "waypoints": [waypoint.model_dump() for waypoint in request.waypoints or []],
+        "speed_percent": request.speed_percent,
+    }
+    device = None
+    confirmation_required = False
+    try:
+        device = _ensure_robot_command_safety(
+            db,
+            current_user["tenant_id"],
+            request.robot_id,
+            allowed_control_modes={"manual"},
+        )
+        if device is None:
+            raise HTTPException(status_code=404, detail="A registered robot is required")
+        confirmation_required = command_requires_confirmation(device, "NAVIGATE")
+        operation_block = _robot_operation_block_reason(
+            device,
+            "NAVIGATE",
+            _numeric_robot_parameters(parameters),
+        )
+        if operation_block:
+            category, reason = operation_block
+            raise HTTPException(
+                status_code=422 if category in {"command", "bounds"} else 409,
+                detail=reason,
+            )
+        if confirmation_required and not request.confirmed:
+            raise HTTPException(
+                status_code=428,
+                detail="Operator confirmation is required for this navigation command",
+            )
+        rate_block = reserve_command_slot(
+            db, device, current_user["tenant_id"], "NAVIGATE"
+        )
+        if rate_block:
+            raise HTTPException(status_code=429, detail=rate_block[1])
+    except HTTPException as exc:
+        category = _robot_block_category(db, current_user["tenant_id"], exc)
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_navigation_command_blocked",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.command_id,
+                    command="NAVIGATE",
+                    parameters=parameters,
+                    decision="blocked",
+                    category=category,
+                    reason=str(exc.detail),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                    rule_id=(
+                        check_safety_for_tenant(db, current_user["tenant_id"])[2]
+                        if category == "safety"
+                        else None
+                    ),
+                ),
+            },
+            "blocked",
+        )
+        raise
+
     connector = get_robotics_connector()
+    try:
+        _require_grpc_connection(connector, "navigation command")
+    except HTTPException as exc:
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_navigation_command_failed",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.command_id,
+                    command="NAVIGATE",
+                    parameters=parameters,
+                    decision="failed",
+                    category="service_unavailable",
+                    reason=str(exc.detail),
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                ),
+            },
+            "failure",
+        )
+        raise
     result = connector.navigate_to(
         command_id=request.command_id,
         robot_id=request.robot_id,
@@ -464,16 +1163,50 @@ async def navigate_robot(request: NavigationCommandRequest, current_user=Depends
         use_obstacles_map=request.use_obstacles_map,
         timeout_seconds=request.timeout_seconds,
         zone_id=request.zone_id,
+        tenant_id=current_user["tenant_id"],
     )
-    blockchain = get_blockchain_connector()
-    _record_robot_audit(
+    if result.get("source") == "fallback" or result.get("command_id") != request.command_id:
+        _record_robot_actor_decision(
+            db,
+            current_user,
+            "robot_navigation_command_failed",
+            request.robot_id,
+            {
+                **command_audit_details(
+                    db,
+                    current_user["tenant_id"],
+                    command_id=request.command_id,
+                    command="NAVIGATE",
+                    parameters=parameters,
+                    decision="failed",
+                    category="invalid_acknowledgment",
+                    reason="Robotics service returned an unsuccessful or mismatched navigation result",
+                    confirmation_required=confirmation_required,
+                    operator_confirmed=request.confirmed,
+                    acknowledgment={"status": "invalid", "response": result},
+                ),
+                "response": result,
+            },
+            "failure",
+        )
+        raise HTTPException(status_code=503, detail="Navigation command was not dispatched")
+    _record_robot_actor_decision(
         db,
-        blockchain,
-        current_user["tenant_id"],
+        current_user,
         "robot_navigation_command",
+        request.robot_id,
         {
-            "command_id": request.command_id,
-            "robot_id": request.robot_id,
+            **command_audit_details(
+                db,
+                current_user["tenant_id"],
+                command_id=request.command_id,
+                command="NAVIGATE",
+                parameters=parameters,
+                decision="accepted",
+                confirmation_required=confirmation_required,
+                operator_confirmed=request.confirmed,
+                acknowledgment=result,
+            ),
             "destination": request.destination.dict(),
             "waypoints": [waypoint.dict() for waypoint in request.waypoints or []],
             "speed_percent": request.speed_percent,
@@ -482,66 +1215,148 @@ async def navigate_robot(request: NavigationCommandRequest, current_user=Depends
             "zone_id": request.zone_id,
             "result": result,
         },
+        "success",
     )
     return {
-        "status": "success",
-        "message": "Navigation command sent",
+        "status": "accepted",
+        "message": "Navigation command accepted by the configured gRPC service; physical execution is not implied",
         "data": result,
     }
 
 @router.get("/navigation-status/{robot_id}", response_model=List[Dict[str, Any]])
 async def get_navigation_status(robot_id: str, robot_type: Optional[str] = None, current_user=Depends(get_current_user)):
     connector = get_robotics_connector()
-    return connector.get_navigation_status(robot_id=robot_id, robot_type=robot_type)
+    _require_grpc_connection(connector, "navigation status lookup")
+    result = connector.get_navigation_status(
+        robot_id=robot_id,
+        robot_type=robot_type,
+        tenant_id=current_user["tenant_id"],
+    )
+    _require_grpc_connection(connector, "navigation status lookup")
+    return result
 
 @router.post("/sensor-data", response_model=StandardResponse)
-async def report_sensor_data(request: SensorDataPayload, current_user=Depends(get_current_user)):
+async def report_sensor_data(
+    request: SensorDataPayload,
+    current_user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "robot telemetry report")
     result = connector.report_sensor_data(
         robot_id=request.robot_id,
         health=request.health,
         environment=request.environment,
         observations=request.observations,
         timestamp_ms=request.timestamp_ms,
+        tenant_id=current_user["tenant_id"],
+        zone_id=request.zone_id or 0,
+    )
+    if result.get("source") == "fallback":
+        raise HTTPException(status_code=503, detail="Robot telemetry was not delivered")
+    _record_robot_audit(
+        db,
+        get_blockchain_connector(),
+        current_user["tenant_id"],
+        "robot_telemetry_reported",
+        {
+            "robot_id": request.robot_id,
+            "zone_id": request.zone_id,
+            "timestamp_ms": request.timestamp_ms,
+            "result": result,
+        },
     )
     return {
-        "status": "success",
+        "status": "accepted",
         "message": result.get("message", "Sensor data reported"),
     }
 
 @router.post("/emergency-stop", response_model=StandardResponse)
-async def emergency_stop(request: RobotHealthQuery, current_user=Depends(get_current_user)):
+async def emergency_stop(
+    request: RobotHealthQuery,
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
+    _get_tenant_robot_device(db, current_user["tenant_id"], request.robot_id)
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "emergency stop")
     result = connector.emergency_stop(
         robot_id=request.robot_id,
         robot_type=request.robot_type,
+        tenant_id=current_user["tenant_id"],
+    )
+    if not _robot_command_acknowledged(result):
+        reason = "Emergency stop was not confirmed by the robotics service"
+        _record_legacy_robot_command_failure(
+            db, current_user, request.robot_id, "emergency_stop", result, reason
+        )
+        status_code = 503 if result.get("source") == "fallback" else 502
+        detail = (
+            "Emergency stop was not delivered; use the local physical emergency stop"
+            if status_code == 503
+            else reason
+        )
+        raise HTTPException(status_code=status_code, detail=detail)
+    _record_robot_audit(
+        db,
+        get_blockchain_connector(),
+        current_user["tenant_id"],
+        "robot_emergency_stop_requested",
+        {"robot_id": request.robot_id, "result": result},
     )
     return {
-        "status": "success",
-        "message": result.get("message", "Emergency stop issued"),
+        "status": "accepted",
+        "message": "Emergency-stop request accepted by the configured gRPC service; physical stop confirmation is not implied",
     }
 
 @router.post("/cancel-task", response_model=StandardResponse)
-async def cancel_task(request: RobotHealthQuery, current_user=Depends(get_current_user)):
+async def cancel_task(
+    request: RobotHealthQuery,
+    current_user=Depends(require_permission("devices.control")),
+    db: Session = Depends(get_db),
+):
+    _get_tenant_robot_device(db, current_user["tenant_id"], request.robot_id)
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "task cancellation")
     result = connector.cancel_task(
         robot_id=request.robot_id,
         robot_type=request.robot_type,
+        tenant_id=current_user["tenant_id"],
+    )
+    if not _robot_command_acknowledged(result):
+        reason = "Task cancellation was not confirmed by the robotics service"
+        _record_legacy_robot_command_failure(
+            db, current_user, request.robot_id, "cancel_task", result, reason
+        )
+        status_code = 503 if result.get("source") == "fallback" else 502
+        detail = "Task cancellation was not delivered" if status_code == 503 else reason
+        raise HTTPException(status_code=status_code, detail=detail)
+    _record_robot_audit(
+        db,
+        get_blockchain_connector(),
+        current_user["tenant_id"],
+        "robot_task_cancellation_requested",
+        {"robot_id": request.robot_id, "result": result},
     )
     return {
-        "status": "success",
+        "status": "accepted",
         "message": result.get("message", "Task cancellation issued"),
     }
 
 @router.get("/active", response_model=List[Dict[str, Any]])
 async def list_active_robots(current_user=Depends(get_current_user)):
     connector = get_robotics_connector()
-    return connector.list_active_robots()
+    _require_grpc_connection(connector, "active robot lookup")
+    result = connector.list_active_robots(tenant_id=current_user["tenant_id"])
+    _require_grpc_connection(connector, "active robot lookup")
+    return result
 
 
 @router.post("/fleet/coordinate", response_model=schemas.FleetCoordinationResponse)
 async def fleet_coordinate_task(request: schemas.FleetCoordinationRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
+    _ensure_robot_command_safety(db, current_user["tenant_id"])
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "fleet coordination")
     result = connector.coordinate_fleet_task(
         task_type=request.task_type,
         zone_id=request.zone_id,
@@ -549,6 +1364,8 @@ async def fleet_coordinate_task(request: schemas.FleetCoordinationRequest, curre
         robot_count=request.robot_count,
         task_parameters=request.task_parameters,
     )
+    if result.get("source") == "fallback":
+        raise HTTPException(status_code=503, detail="Fleet coordination is unavailable")
     blockchain = get_blockchain_connector()
     _record_robot_audit(
         db,
@@ -570,10 +1387,13 @@ async def fleet_coordinate_task(request: schemas.FleetCoordinationRequest, curre
 @router.post("/fleet/optimize", response_model=schemas.FleetOptimizationResponse)
 async def fleet_optimize_deployment(request: schemas.FleetOptimizationRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "fleet optimization")
     result = connector.optimize_fleet_deployment(
         zone_id=request.zone_id,
         optimization_criteria=request.optimization_criteria,
     )
+    if result.get("source") == "fallback":
+        raise HTTPException(status_code=503, detail="Fleet optimization is unavailable")
     blockchain = get_blockchain_connector()
     _record_robot_audit(
         db,
@@ -592,16 +1412,20 @@ async def fleet_optimize_deployment(request: schemas.FleetOptimizationRequest, c
 @router.get("/fleet/status", response_model=schemas.FleetStatusResponse)
 async def fleet_status(zone_id: Optional[str] = None, current_user=Depends(get_current_user)):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "fleet status lookup")
     return connector.get_fleet_status(zone_id=zone_id)
 
 
 @router.post("/fleet/emergency-stop", response_model=schemas.EmergencyFleetStopResponse)
 async def fleet_emergency_stop(request: schemas.EmergencyFleetStopRequest, current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "fleet emergency stop")
     result = connector.emergency_fleet_stop(
         zone_id=request.zone_id,
         reason=request.reason,
     )
+    if result.get("source") == "fallback" or result.get("emergency_stop_issued") is not True:
+        raise HTTPException(status_code=503, detail="Fleet emergency stop was not confirmed by the service")
     blockchain = get_blockchain_connector()
     _record_robot_audit(
         db,
@@ -1041,6 +1865,7 @@ async def recover_estate_state(
 @router.post("/sync/recover/bootstrap", response_model=Dict[str, Any])
 async def bootstrap_estate_recovery(
     request: EstateStateRecoveryRequest,
+    current_user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     snapshot = (
@@ -1052,6 +1877,8 @@ async def bootstrap_estate_recovery(
         raise HTTPException(status_code=404, detail="Estate snapshot not found")
 
     tenant_id = snapshot.tenant_id
+    if tenant_id != current_user["tenant_id"]:
+        raise HTTPException(status_code=404, detail="Estate snapshot not found")
     return _restore_snapshot_payload(db, tenant_id, snapshot)
 
 
@@ -1094,6 +1921,7 @@ async def complete_data_sync_job(
 async def get_real_time_status(current_user=Depends(get_current_user), db: Session = Depends(get_db)):
     """Get comprehensive real-time system status for monitoring dashboard."""
     connector = get_robotics_connector()
+    _require_grpc_connection(connector, "real-time fleet status")
     tenant_id = current_user["tenant_id"]
 
     # Get fleet status

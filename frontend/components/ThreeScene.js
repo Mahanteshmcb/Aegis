@@ -24,16 +24,16 @@ function EntityMesh({ entity, selected, onSelect, onHover }) {
 
   const color = entity.type === 'robot' ? '#ff6b6b' : entity.type === 'pump' ? '#4dabf7' : '#90ee90'
 
-  // Map logical entity types to model files in public/models
+  // Use only reviewed CC0 files; unknown types keep the procedural box.
   const modelMap = {
-    robot: { url: '/models/Fox.glb', scale: 0.25 },
-    vehicle: { url: '/models/ToyCar.glb', scale: 0.5 },
-    truck: { url: '/models/CesiumMilkTruck.glb', scale: 0.5 },
-    device: { url: '/models/DamagedHelmet.glb', scale: 0.5 },
-    box: { url: '/models/BoxTextured.glb', scale: 0.8 },
+    vehicle: { url: '/assets/polyhaven/covered_car/covered_car.gltf', scale: 0.5 },
+    truck: { url: '/assets/polyhaven/covered_car/covered_car.gltf', scale: 0.5 },
+    device: { url: '/assets/polyhaven/security_camera_01/security_camera_01.gltf', scale: 0.5 },
   }
 
-  const modelEntry = entity.model ? { url: `/models/${entity.model}`, scale: 0.6 } : (modelMap[entity.type] || { url: null, scale: 0.6 })
+  const modelEntry = entity.model === 'ToyCar.glb'
+    ? { url: '/models/ToyCar.glb', scale: 0.6 }
+    : (modelMap[entity.type] || { url: null, scale: 0.6 })
 
   useCursor(true, 'pointer')
 
@@ -236,8 +236,11 @@ export default function ThreeScene({ entities = [], zones = [], onCreateEntity =
   // Note: Camera control happens inside Canvas via CameraController (useThree must run in Canvas)
 
   useEffect(() => {
-    // preload common models found in public/models for snappy first render
-    const models = ['/models/BoxTextured.glb', '/models/CesiumMilkTruck.glb', '/models/DamagedHelmet.glb', '/models/Fox.glb', '/models/ToyCar.glb']
+    const models = [
+      '/models/ToyCar.glb',
+      '/assets/polyhaven/covered_car/covered_car.gltf',
+      '/assets/polyhaven/security_camera_01/security_camera_01.gltf',
+    ]
     models.forEach((m) => {
       try {
         useGLTF.preload(m)
@@ -385,9 +388,9 @@ export default function ThreeScene({ entities = [], zones = [], onCreateEntity =
 function PlacementPanel({ isPlacing, placementPos, placementRotation = 0, onChangeRotation = () => {}, onCreate }) {
   const [name, setName] = useState('New Device')
   const [type, setType] = useState('device')
-  const [model, setModel] = useState('BoxTextured.glb')
+  const [model, setModel] = useState('ToyCar.glb')
 
-  const models = ['BoxTextured.glb', 'CesiumMilkTruck.glb', 'DamagedHelmet.glb', 'Fox.glb', 'ToyCar.glb']
+  const models = ['ToyCar.glb']
 
   return (
     <div className="bg-white/95 p-3 rounded shadow-sm text-sm">
