@@ -413,8 +413,8 @@ def change_password(
     from passlib.hash import bcrypt
     from backend.models_db import Session as UserSession
 
-    if len(request.new_password) < 8:
-        raise HTTPException(status_code=400, detail="New password must be at least 8 characters")
+    if len(request.new_password) < 16:
+        raise HTTPException(status_code=400, detail="New password must be at least 16 characters")
     user = crud.get_user_by_id(db, current_user["id"])
     if not user or user.tenant_id != current_user["tenant_id"]:
         raise HTTPException(status_code=404, detail="User not found")

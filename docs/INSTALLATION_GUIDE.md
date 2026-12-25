@@ -8,29 +8,61 @@
 
 ## Customer workstation bundle
 
-Build the cross-platform, simulation-only Compose ZIP from the repository root:
+Download the latest published bundle from
+[GitHub Releases](https://github.com/Mahanteshmcb/Aegis/releases). For commits
+that are not tagged releases, open the repository's **Actions** tab, select
+**Customer package**, and download the matching `aegis-package-<version>`
+artifact from a successful workflow run.
+
+To build the ZIP yourself from the repository root:
 
 ```bash
-python scripts/build_customer_package.py
+python scripts/build_customer_package.py --version 1.0.0
 ```
 
-For Windows customers, build the optional convenience launcher first from
-Windows PowerShell 5.1; the package builder includes it when present:
+For Windows customers, build the graphical installer and maintenance manager
+first from Windows PowerShell 5.1; the package builder includes it when present.
+Linux and macOS use the included terminal scripts, which show Docker build output:
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_windows_launcher.ps1
-python .\scripts\build_customer_package.py
+python .\scripts\build_customer_package.py --version 1.0.0
 ```
 
-The output is `release/aegis-simulation-compose.zip` with a SHA-256 sidecar.
-This builds the current V1 workstation bundle (version 1.0.0) from the
-repository. It requires Docker Compose v2 and internet access for the first
-image build.
+The output is `release/aegis_v1.0.0.zip` with a SHA-256 sidecar, and the
+archive contains a matching `aegis_v1.0.0/` folder. Use the intended version
+for both the `--version` argument and release tag. To publish version 1.0.0,
+push the matching tag `v1.0.0`; the **Customer package** workflow builds,
+tests, and attaches the versioned ZIP and checksum to that release. Push to
+`main`/`master` or open a pull request to build a development Actions artifact
+without publishing a release.
+
+For later releases, use the new version in the build command and matching tag.
+For example, after committing and pushing the version you want to distribute:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+Then open the repository's **Releases** page and download
+`aegis_v1.0.0.zip` and its `.sha256` file. For a non-release build, download
+the matching versioned artifact from the successful run in **Actions**.
+
+The ZIP is not dependency-free: installing and running it requires Docker
+Engine with Docker Compose v2 and internet access for the first image build.
+On Windows, install Docker Desktop with its WSL2 backend. The GUI shows setup
+stages and Docker build logs. First install asks for the initial administrator
+email and generates a one-time password in `customer-data/initial-admin.txt`;
+sign in, change that password, and delete the file. The ZIP itself is not
+password-protected.
+
 It binds to loopback only, keeps physical outputs and media uploads disabled,
 and is not a signed native installer or a public production deployment. The
-optional `Aegis.exe` is a Windows launcher only; it does not replace Docker
-Desktop or embed the application services. Extract the ZIP into a user-owned
-directory and follow its included `README.md` for install and verification.
+optional `Aegis.exe` is a Windows GUI manager, not a self-contained application;
+it does not replace Docker Desktop or embed the application services. Extract
+the ZIP into a user-owned directory and follow its included `README.md` for
+installation, updates, backups, and verification.
 
 ---
 

@@ -1,0 +1,111 @@
+name: Customer package
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    outputs:
+      package_version: ${{ steps.package-version.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Determine package version
+        id: package-version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$') {
+              throw "Release tags must use v<major>.<minor>.<patch> format."
+            }
+            $version = $env:GITHUB_REF_NAME.Substring(1)
+          } else {
+            $version = "0.0.0-dev.$env:GITHUB_RUN_NUMBER"
+          }
+          "package_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: Install package-test dependency
+        run: python -m pip install pytest
+      - name: Build Windows launcher
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\build_windows_launcher.ps1
+      - name: Validate installer script syntax
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem customer_package -Filter '*.ps1'
+          foreach ($file in $files) {
+            $tokens = $null
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.Message }
+              throw "PowerShell parse failed: $($file.Name)"
+            }
+          }
+      - name: Validate shell script syntax
+        shell: bash
+        run: |
+          for script in customer_package/*.sh; do
+            bash -n "$script"
+          done
+      - name: Test and build customer ZIP
+        env:
+          PACKAGE_VERSION: ${{ steps.package-version.outputs.package_version }}
+        run: |
+          python -m pytest --noconftest -q tests/test_customer_package.py
+          python .\scripts\build_customer_package.py --version $env:PACKAGE_VERSION
+          $archive = "release\aegis_v$env:PACKAGE_VERSION.zip"
+          python -m zipfile -t $archive
+          python -c "import hashlib, pathlib, sys; p=pathlib.Path(sys.argv[1]); expected=p.with_suffix(p.suffix+'.sha256').read_text().split()[0]; actual=hashlib.sha256(p.read_bytes()).hexdigest(); assert actual == expected, 'SHA-256 sidecar does not match ZIP'" $archive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: aegis-package-${{ steps.package-version.outputs.package_version }}
+          path: |
+            release/aegis_v${{ steps.package-version.outputs.package_version }}.zip
+            release/aegis_v${{ steps.package-version.outputs.package_version }}.zip.sha256
+          if-no-files-found: error
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: aegis-package-${{ needs.build.outputs.package_version }}
+          path: release
+      - name: Publish GitHub Release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_VERSION: ${{ needs.build.outputs.package_version }}
+        run: |
+          archive="release/aegis_v${PACKAGE_VERSION}.zip"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              "$archive" \
+              "$archive.sha256" \
+              --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              "$archive" \
+              "$archive.sha256" \
+              --verify-tag \
+              --title "Aegis $GITHUB_REF_NAME" \
+              --notes "Simulation-only Aegis workstation bundle with encrypted database backup and restore. See the included README for prerequisites and installation instructions."
+          fi

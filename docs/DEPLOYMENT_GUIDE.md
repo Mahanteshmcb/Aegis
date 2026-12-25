@@ -550,6 +550,13 @@ interactive use. Keep the key in the protected directory. Set
 `AEGIS_PILOT_MEDIA_DIR` to an existing local media directory. The
 simulation-only flags continue to disable physical outputs and media uploads.
 
+The customer workstation installer creates a unique local CA for each
+installation and discards its signing key after issuing the localhost
+certificate. Trust is an explicit, per-user action; the Windows manager shows
+the CA's SHA-256 fingerprint and can add or remove only that certificate in
+the current user's root store. Do not distribute the local CA or use it for
+remote clients.
+
 Use the production values and separate database roles from the Compose
 setup above. Store the local environment file outside source control and
 restrict it to the operating account. The following examples assume an
@@ -570,6 +577,39 @@ Keep Docker running
 under the local operator account for the agreed availability window. If
 using a private pilot network later, use the private-host topology above and
 verify its hostname, certificates, and network separately. [Docker Compose startup order](https://docs.docker.com/compose/how-tos/startup-order/).
+
+### Public-domain HTTPS for remote users
+
+This is a separate host deployment, not a setting for the workstation ZIP.
+The ZIP is loopback-only and serves `aegis.localhost`, which is not a public
+domain and cannot receive a public ACME certificate. Do not publish its local
+CA or private key.
+
+For an intentionally remote deployment, use a domain you control and point
+its DNS records to the host. Obtain a certificate from a publicly trusted
+ACME service (such as Let's Encrypt) or your organization's managed public
+trust service. Configure the host NGINX
+[pilot template](../deploy/nginx/aegis-pilot.conf) with the exact hostname and
+the issuer-provided full certificate chain and private-key paths. Keep the
+private key outside the repository, ZIP, container images, and customer data
+bundle; restrict host permissions and configure automated renewal with a
+validated NGINX reload hook. Keep the application's backend and frontend
+upstreams bound to loopback and expose only the TLS-terminating edge.
+
+Build the frontend with `NEXT_PUBLIC_API_URL` set to
+`https://<your-domain>`, and set `CORS_ORIGINS` and `AEGIS_ALLOWED_HOSTS` to
+that same exact hostname. Preserve the template's HTTP-to-HTTPS redirect, TLS
+settings, and rate limits. Verify
+DNS, certificate chain and renewal, host-header rejection, same-origin login
+and CSRF behavior, health endpoints, and proxy limits from outside the host.
+Run `python scripts/probe_pilot.py https://<your-domain>` without a private
+CA override to verify normal public trust.
+
+The repository currently describes a private simulation pilot, and its
+staging acceptance and customer-launch gates remain pending. These TLS
+building blocks are not approval to expose Aegis publicly or a claim of
+production readiness; complete the documented pilot, recovery, security, and
+operational acceptance checks before enabling remote access.
 
 ### Option 2: Kubernetes Deployment
 

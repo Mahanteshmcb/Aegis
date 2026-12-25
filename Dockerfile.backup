@@ -1,0 +1,9 @@
+FROM python:3.11-slim
+
+RUN python -m pip install --no-cache-dir "cryptography>=42.0,<47.0"
+
+COPY customer_package/backup_crypto.py /app/backup_crypto.py
+
+ENV PYTHONDONTWRITEBYTECODE=1
+USER 70:70
+ENTRYPOINT ["python", "/app/backup_crypto.py"]

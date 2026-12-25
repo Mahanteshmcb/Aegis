@@ -12,6 +12,10 @@ __pypackages__/
 **/*.db-*
 **/*.sqlite3
 backups/
+customer-data/
+release/
+*.dump
+*.aegisbackup
 docker-compose.yml
 .git/
 .gitignore

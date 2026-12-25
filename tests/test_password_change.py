@@ -14,6 +14,13 @@ def test_password_change_verifies_current_password_and_updates_credentials(clien
     assert registration.status_code == 200
 
     headers = {"Authorization": "Bearer test-token"}
+    weak_change = client.post(
+        "/api/v1/auth/change-password",
+        headers=headers,
+        json={"current_password": "old-password-123", "new_password": "admin1234"},
+    )
+    assert weak_change.status_code == 400
+
     invalid_change = client.post(
         "/api/v1/auth/change-password",
         headers=headers,

@@ -1,3 +1,4 @@
+param([string]$AdminEmail)
 $ErrorActionPreference = 'Stop'
 $Root = $PSScriptRoot
 $Project = 'aegis-customer'
@@ -11,24 +12,36 @@ Set-Location $Root
 function Invoke-AegisCompose {
     param([string[]]$ComposeArguments)
     $Arguments = @(
-        'compose', '--project-name', $Project, '--env-file', $EnvFile,
+        'compose', '--progress', 'plain', '--project-name', $Project, '--env-file', $EnvFile,
         '-f', 'docker-compose.yml',
         '-f', 'deploy/compose.local.yml',
         '-f', 'deploy/compose.customer.yml'
     ) + $ComposeArguments
     $PreviousErrorActionPreference = $ErrorActionPreference
+    $PreviousDatabaseUrl = $env:DATABASE_URL
     try {
         $ErrorActionPreference = 'Continue'
-        $ComposeOutput = & docker @Arguments 2>&1
+        Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+        & docker @Arguments 2>&1 | ForEach-Object { Write-Output $_ }
         $ComposeExitCode = $LASTEXITCODE
     }
     finally {
+        if ($null -ne $PreviousDatabaseUrl) {
+            $env:DATABASE_URL = $PreviousDatabaseUrl
+        }
+        else {
+            Remove-Item Env:DATABASE_URL -ErrorAction SilentlyContinue
+        }
         $ErrorActionPreference = $PreviousErrorActionPreference
     }
     if ($ComposeExitCode -ne 0) {
-        $ComposeOutput | ForEach-Object { Write-Output $_ }
         throw "Docker Compose failed (exit code $ComposeExitCode)."
     }
+}
+
+function Write-AegisProgress {
+    param([int]$Percent, [string]$Message)
+    Write-Output ("[AEGIS_PROGRESS:{0}] {1}" -f $Percent, $Message)
 }
 
 function New-AegisSecret {
@@ -58,6 +71,7 @@ function Protect-AegisPath {
     }
 }
 
+Write-AegisProgress 5 'Checking Docker and required tools'
 if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
     throw 'Install and start Docker Desktop with the WSL2 backend, then rerun this installer.'
 }
@@ -74,6 +88,7 @@ New-Item -ItemType Directory -Force -Path $TlsDir, $MediaDir | Out-Null
 Protect-AegisPath -Path $DataDir -Directory
 
 if (-not (Test-Path -LiteralPath $EnvFile)) {
+    Write-AegisProgress 10 'Preparing first-run configuration'
     $ExistingVolume = & docker volume ls --filter "name=${Project}_postgres_data" --format '{{.Name}}'
     if ($LASTEXITCODE -ne 0) {
         throw 'Could not inspect Docker volumes.'
@@ -82,7 +97,9 @@ if (-not (Test-Path -LiteralPath $EnvFile)) {
         throw "Refusing to reuse database volume $ExistingVolume without its original credentials."
     }
 
-    $AdminEmail = Read-Host 'Initial administrator email'
+    if (-not $AdminEmail) {
+        $AdminEmail = Read-Host 'Initial administrator email'
+    }
     if ($AdminEmail -notmatch '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$') {
         throw 'Enter a valid email address using standard characters.'
     }
@@ -118,23 +135,48 @@ if (-not (Test-Path -LiteralPath $EnvFile)) {
     Protect-AegisPath -Path $AdminFile
 }
 
+Write-AegisProgress 18 'Preparing local TLS certificate and protected data folders'
 $Certificate = Join-Path $TlsDir 'pilot.crt'
 $PrivateKey = Join-Path $TlsDir 'pilot.key'
 if (-not (Test-Path -LiteralPath $Certificate) -and -not (Test-Path -LiteralPath $PrivateKey)) {
     $TlsPath = (Resolve-Path -LiteralPath $TlsDir).Path
-    $CertificateCommand = "set -eu; trap 'rm -f /tls/ca.key /tls/pilot.csr /tls/ca.srl' EXIT; apk add --no-cache openssl >/dev/null; openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -keyout /tls/ca.key -out /tls/ca.crt -subj /CN=Aegis-Local-Localhost-CA -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign; openssl req -new -newkey rsa:3072 -nodes -keyout /tls/pilot.key -out /tls/pilot.csr -subj /CN=aegis.localhost -addext subjectAltName=DNS:aegis.localhost; openssl x509 -req -in /tls/pilot.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -out /tls/pilot.crt -days 365 -sha256 -copy_extensions copy"
+    $CertificateScriptName = '.aegis-generate-tls-' + [Guid]::NewGuid().ToString('N') + '.sh'
+    $CertificateScriptPath = Join-Path $TlsDir $CertificateScriptName
+    $CertificateCommand = @'
+set -eu
+trap 'rm -f /tls/ca.key /tls/pilot.csr /tls/ca.srl' EXIT
+for attempt in 1 2 3 4 5; do
+    if apk add --no-cache openssl >/dev/null; then
+        break
+    fi
+    if [ "$attempt" -eq 5 ]; then
+        echo 'Unable to download OpenSSL after five attempts; check Docker DNS and network access.' >&2
+        exit 1
+    fi
+    delay=$((attempt * 3))
+    echo "OpenSSL download failed; retrying in ${delay}s ($attempt/5)." >&2
+    sleep "$delay"
+done
+openssl req -x509 -newkey rsa:3072 -nodes -days 3650 -keyout /tls/ca.key -out /tls/ca.crt -subj /CN=Aegis-Local-Localhost-CA -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign
+openssl req -new -newkey rsa:3072 -nodes -keyout /tls/pilot.key -out /tls/pilot.csr -subj /CN=aegis.localhost -addext subjectAltName=DNS:aegis.localhost
+openssl x509 -req -in /tls/pilot.csr -CA /tls/ca.crt -CAkey /tls/ca.key -CAcreateserial -out /tls/pilot.crt -days 365 -sha256 -copy_extensions copy
+'@
+    $CertificateCommand = $CertificateCommand -replace "`r`n", "`n"
+    [System.IO.File]::WriteAllText($CertificateScriptPath, $CertificateCommand, [System.Text.Encoding]::ASCII)
     $PreviousErrorActionPreference = $ErrorActionPreference
     try {
         $ErrorActionPreference = 'Continue'
-        $CertificateOutput = & docker run --rm --mount "type=bind,source=$TlsPath,target=/tls" --entrypoint sh alpine:3.23 -c $CertificateCommand 2>&1
+        & docker run --rm --mount "type=bind,source=$TlsPath,target=/tls" --entrypoint sh alpine:3.23 "/tls/$CertificateScriptName" 2>&1 | ForEach-Object { Write-Output $_ }
         $CertificateExitCode = $LASTEXITCODE
     }
     finally {
         $ErrorActionPreference = $PreviousErrorActionPreference
+        if (Test-Path -LiteralPath $CertificateScriptPath) {
+            Remove-Item -LiteralPath $CertificateScriptPath -Force
+        }
     }
     if ($CertificateExitCode -ne 0) {
-        $CertificateOutput | ForEach-Object { Write-Output $_ }
-        throw 'Could not generate the local TLS certificate.'
+        throw 'Could not generate the local TLS certificate. Check Docker DNS/network access and retry; setup credentials were preserved.'
     }
     Protect-AegisPath -Path $PrivateKey
 }
@@ -142,6 +184,7 @@ elseif (-not (Test-Path -LiteralPath $Certificate) -or -not (Test-Path -LiteralP
     throw 'TLS directory must contain both pilot.crt and pilot.key; refusing partial replacement.'
 }
 
+Write-AegisProgress 25 'Building Docker images, starting services, and applying database migrations'
 Invoke-AegisCompose -ComposeArguments @('config', '--quiet')
 Invoke-AegisCompose -ComposeArguments @('up', '--detach', '--build', '--wait', '--wait-timeout', '300')
 
@@ -154,11 +197,13 @@ for ($Index = 0; $Index -lt $Environment.Count; $Index++) {
     }
 }
 if ($HasBootstrap) {
+    Write-AegisProgress 92 'Finishing administrator setup'
     [System.IO.File]::WriteAllLines($EnvFile, $Environment, [System.Text.Encoding]::ASCII)
     Protect-AegisPath -Path $EnvFile
     Invoke-AegisCompose -ComposeArguments @('up', '--detach', '--force-recreate', '--wait', '--wait-timeout', '180', 'backend')
 }
 
+Write-AegisProgress 100 'Installation or update completed'
 Write-Output 'Aegis is running at https://aegis.localhost'
 if (Test-Path -LiteralPath $AdminFile) {
     Write-Output "Initial login details: $AdminFile"

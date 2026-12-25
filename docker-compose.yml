@@ -7,6 +7,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - backup_work:/tmp/aegis-backup-work
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
       interval: 5s
@@ -67,6 +68,21 @@ services:
       retries: 3
       start_period: 45s
 
+  backup:
+    build:
+      context: .
+      dockerfile: Dockerfile.backup
+    profiles:
+      - tools
+    cap_drop:
+      - ALL
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - backup_work:/tmp/aegis-backup-work
+    network_mode: none
+
   migrate:
     build:
       context: .
@@ -104,6 +120,7 @@ services:
 
 volumes:
   postgres_data:
+  backup_work:
 
 networks:
   aegis-network:

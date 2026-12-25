@@ -5,6 +5,7 @@ pydantic==2.13.1
 pydantic-settings==2.3.4
 sqlalchemy==2.0.41
 psycopg2-binary==2.9.11
+cryptography>=42.0,<47.0
 # Blockchain/Ethereum stack (compatible versions)
 web3==7.16.0
 eth-account==0.13.6

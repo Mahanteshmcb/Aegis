@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import re
 import stat
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_ROOT = "Aegis-Simulation-Compose"
+VERSION_PATTERN = re.compile(
+    r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+)
 INCLUDED_FILES = (
     ".dockerignore",
     "Dockerfile.backend",
+    "Dockerfile.backup",
     "LICENSE.txt",
     "docker-compose.yml",
 )
@@ -23,10 +28,21 @@ SCRIPT_MAP = {
     "customer_package/README.md": "README.md",
     "customer_package/install.ps1": "install.ps1",
     "customer_package/install.sh": "install.sh",
+    "customer_package/backup.ps1": "backup.ps1",
+    "customer_package/backup.sh": "backup.sh",
+    "customer_package/backup-common.ps1": "backup-common.ps1",
     "customer_package/start.ps1": "start.ps1",
     "customer_package/start.sh": "start.sh",
     "customer_package/stop.ps1": "stop.ps1",
     "customer_package/stop.sh": "stop.sh",
+    "customer_package/update.ps1": "update.ps1",
+    "customer_package/update.sh": "update.sh",
+    "customer_package/manage-https-trust.ps1": "manage-https-trust.ps1",
+    "customer_package/reset-admin-password.ps1": "reset-admin-password.ps1",
+    "customer_package/reset-admin-password.py": "reset-admin-password.py",
+    "customer_package/backup_crypto.py": "customer_package/backup_crypto.py",
+    "customer_package/restore-backup.ps1": "restore-backup.ps1",
+    "customer_package/restore-backup.sh": "restore-backup.sh",
 }
 EXCLUDED_PARTS = {
     ".git",
@@ -69,13 +85,19 @@ def included(relative_path: Path) -> bool:
     return True
 
 
-def package_files() -> list[tuple[Path, str]]:
+def package_files(
+    launcher_path: Path | None = None, version: str = "1.0.0"
+) -> list[tuple[Path, str]]:
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ValueError(f"Invalid package version: {version}")
+
+    package_root = f"aegis_v{version}"
     entries: list[tuple[Path, str]] = []
     for name in INCLUDED_FILES + INCLUDED_DOCS:
         source = ROOT / Path(name)
         if not source.is_file():
             raise FileNotFoundError(f"Required customer-package file is missing: {name}")
-        entries.append((source, f"{PACKAGE_ROOT}/{name}"))
+        entries.append((source, f"{package_root}/{name}"))
 
     for directory in INCLUDED_DIRECTORIES:
         source_dir = ROOT / directory
@@ -85,20 +107,21 @@ def package_files() -> list[tuple[Path, str]]:
             if source.is_file():
                 relative = source.relative_to(ROOT)
                 if included(relative):
-                    entries.append((source, f"{PACKAGE_ROOT}/{relative.as_posix()}"))
+                    entries.append((source, f"{package_root}/{relative.as_posix()}"))
 
     for source_name, package_name in SCRIPT_MAP.items():
         source = ROOT / Path(source_name)
         if not source.is_file():
             raise FileNotFoundError(f"Required customer installer file is missing: {source_name}")
-        entries.append((source, f"{PACKAGE_ROOT}/{package_name}"))
+        entries.append((source, f"{package_root}/{package_name}"))
 
-    launcher = ROOT / "release" / "Aegis.exe"
+    launcher = launcher_path or (ROOT / "release" / "Aegis.exe")
+    launcher = launcher.resolve()
     if launcher.is_file():
-        entries.append((launcher, f"{PACKAGE_ROOT}/Aegis.exe"))
+        entries.append((launcher, f"{package_root}/Aegis.exe"))
     launcher_source = ROOT / "customer_package" / "launcher" / "Program.cs"
     if launcher_source.is_file():
-        entries.append((launcher_source, f"{PACKAGE_ROOT}/launcher/Program.cs"))
+        entries.append((launcher_source, f"{package_root}/launcher/Program.cs"))
 
     return sorted(entries, key=lambda item: item[1])
 
@@ -114,15 +137,30 @@ def sha256_file(path: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--version",
+        default="1.0.0",
+        help="Package version (for example, 1.0.0 or 1.0.0-rc.1)",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
-        default=ROOT / "release" / "aegis-simulation-compose.zip",
-        help="ZIP output path",
+        help="ZIP output path (defaults to release/aegis_v<VERSION>.zip)",
+    )
+    parser.add_argument(
+        "--launcher",
+        type=Path,
+        help="Windows launcher to include instead of release/Aegis.exe",
     )
     args = parser.parse_args()
-    output = args.output.resolve()
+    if not VERSION_PATTERN.fullmatch(args.version):
+        parser.error(f"invalid package version: {args.version}")
+    output = (
+        args.output.resolve()
+        if args.output
+        else ROOT / "release" / f"aegis_v{args.version}.zip"
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
-    entries = package_files()
+    entries = package_files(args.launcher, args.version)
 
     with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=6) as archive:
         for source, archive_name in entries:
